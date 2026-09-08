@@ -20,7 +20,9 @@
 		ChevronUp,
 		ChevronDown,
 		HelpCircle,
-		Bell
+		Bell,
+		Layers,
+		TrendingUp
 	} from '@lucide/svelte';
 	import { toast } from 'svelte-sonner';
 	import { copyToClipboard } from '$lib/utils/clipboard.ts';
@@ -74,6 +76,7 @@
 		source: string;
 		starred: boolean;
 		category: string;
+		story_group_id?: string | null;
 		is_read?: boolean;
 	};
 	type Category = {
@@ -256,6 +259,40 @@
 			: baseFilteredArticles
 	);
 
+	// Collapse syndicated copies into one story card. The first occurrence in
+	// list order is the primary; later members attach to it as "+N more".
+	type StoryItem = FeedItem & { storyMembers?: FeedItem[] };
+	let expandedStories = $state(new Set<string>());
+	const groupedArticles = $derived.by((): StoryItem[] => {
+		const items: StoryItem[] = [];
+		const groupIndex = new Map<string, number>();
+		for (const article of filteredArticles) {
+			const groupId = article.story_group_id;
+			if (groupId) {
+				const existingAt = groupIndex.get(groupId);
+				if (existingAt !== undefined) {
+					const primary = items[existingAt];
+					primary.storyMembers = primary.storyMembers || [];
+					primary.storyMembers.push(article);
+					continue;
+				}
+				groupIndex.set(groupId, items.length);
+			}
+			items.push({ ...article });
+		}
+		return items;
+	});
+
+	function toggleStoryGroup(groupId: string) {
+		const next = new Set(expandedStories);
+		if (next.has(groupId)) {
+			next.delete(groupId);
+		} else {
+			next.add(groupId);
+		}
+		expandedStories = next;
+	}
+
 	// Total search result count (only relevant when searching)
 	const searchResultCount = $derived(
 		isSearchMode ? searchResults.flatMap((cat) => cat.feed_items).length : 0
@@ -333,6 +370,35 @@
 		isSearchMode = false;
 		searchResults = [];
 		await loadInitialArticles();
+	}
+
+	function applyTrendingTerm(term: string) {
+		searchQuery = term;
+		performSearch(term);
+	}
+
+	// ---- Trending strip ----
+	type TrendingItem = {
+		category: string;
+		term: string;
+		article_count: number;
+		source_count: number;
+	};
+	let trendingItems = $state<TrendingItem[]>([]);
+
+	async function loadTrending() {
+		try {
+			const categoryParam =
+				selectedCategory !== 'all'
+					? `?category=${encodeURIComponent(selectedCategory)}`
+					: '';
+			const response = await fetch(`/api/trending${categoryParam}`);
+			if (!response.ok) return;
+			const payload = await response.json();
+			trendingItems = payload.items || [];
+		} catch {
+			// strip is optional — silently skip on failure
+		}
 	}
 
 	async function toggleStarredView() {
@@ -1002,6 +1068,9 @@
 		lastCheckTimestamp = new Date().toISOString();
 		console.log('[Updates] Polling started. Initial timestamp:', lastCheckTimestamp);
 
+		// Trending strip
+		loadTrending();
+
 		// Poll every 30 seconds
 		updateCheckInterval = setInterval(() => {
 			console.log('[Updates] Polling interval triggered');
@@ -1195,6 +1264,26 @@
 						<Separator />
 					</div>
 
+					<!-- Trending strip -->
+					{#if trendingItems.length > 0 && !isSearchMode && !isStarredViewActive}
+						<div class="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2">
+							<span class="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+								<TrendingUp class="size-3.5" /> Trending
+							</span>
+							{#each trendingItems as item (item.term + item.category)}
+								<button
+									type="button"
+									class="group flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 text-xs transition-colors hover:border-primary/40 hover:bg-accent"
+									title={`${item.article_count} articles in the last 6h across ${item.source_count} sources`}
+									onclick={() => applyTrendingTerm(item.term)}
+								>
+									<span class="font-medium">{item.term}</span>
+									<span class="text-muted-foreground">{item.article_count}</span>
+								</button>
+							{/each}
+						</div>
+					{/if}
+
 					<!-- Content -->
 					{#if filteredArticles.length === 0}
 						<div class="flex flex-col items-center justify-center py-16 text-center">
@@ -1225,7 +1314,7 @@
 						<div
 							class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5"
 						>
-							{#each filteredArticles as article}
+							{#each groupedArticles as article}
 								<Card
 									class="group flex flex-col overflow-hidden p-4 transition-all hover:shadow-lg sm:p-6 {article.is_read
 										? 'opacity-60'
@@ -1332,6 +1421,34 @@
 													<ExternalLink class="size-4" />
 												</Button>
 											</div>
+											{#if article.storyMembers?.length}
+												<div class="mt-1 border-t pt-3">
+													<button
+														type="button"
+														class="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+														onclick={() => toggleStoryGroup(article.story_group_id!)}
+													>
+														<Layers class="size-3.5" />
+														{expandedStories.has(article.story_group_id!)
+															? 'Hide other sources'
+															: `+${article.storyMembers.length} more source${article.storyMembers.length > 1 ? 's' : ''}`}
+													</button>
+													{#if expandedStories.has(article.story_group_id!)}
+														<div class="mt-2 space-y-1.5">
+															{#each article.storyMembers as member}
+																<a
+																	href={member.link}
+																	target="_blank"
+																	rel="noopener noreferrer"
+																	class="block truncate text-xs text-muted-foreground hover:text-foreground"
+																>
+																	<span class="font-medium">{member.source}</span> — {member.title}
+																</a>
+															{/each}
+														</div>
+													{/if}
+												</div>
+											{/if}
 										</div>
 									</div>
 								</Card>
@@ -1363,7 +1480,7 @@
 						<!-- Headline View -->
 						<div class="mx-auto">
 							<ul class="grid grid-cols-1 gap-4 md:grid-cols-2">
-								{#each filteredArticles as article}
+								{#each groupedArticles as article}
 									<li
 										class="group flex items-center gap-4 rounded-lg border p-4 transition-all hover:bg-muted {article.is_read
 											? 'opacity-60'
@@ -1445,7 +1562,7 @@
 						<div class="flex flex-col gap-6 lg:grid lg:grid-cols-2">
 							<!-- Article List -->
 							<div class="flex flex-col gap-2">
-								{#each filteredArticles as article, index}
+								{#each groupedArticles as article, index}
 									<Card
 										id={`article-column-${index}`}
 										class="group cursor-pointer transition-all {selectedColumnIndex === index

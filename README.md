@@ -155,6 +155,26 @@ Open:
 http://localhost:3456
 ```
 
+### Upgrading from an older release (Postgres image change)
+
+Newsy now uses the `paradedb/paradedb` Postgres image for advanced
+filtering (rule/mute filters), same-story deduplication, and BM25-ranked
+search. If your deployment was created with the older `postgres:alpine`
+image:
+
+```bash
+docker compose pull newsy_db
+docker compose up -d --build
+```
+
+Your existing data volume is compatible — the database container is
+recreated in place and all migrations apply automatically on startup.
+
+If you stay on vanilla Postgres, the app still runs with reduced
+behavior: keyword filters fall back to simple substring matching and
+search falls back to `ILIKE`. A warning in the app logs tells you when
+this is the case.
+
 ## Web Push and HTTPS
 
 Browser push works only on a **secure origin**:

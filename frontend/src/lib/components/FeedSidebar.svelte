@@ -205,10 +205,11 @@
 	let keywordFilters = $state<any[]>([]);
 	let showFilterDialog = $state(false);
 	let editingFilter = $state<any | null>(null);
+	let filterFormError = $state('');
 	let filterForm = $state({
 		name: '',
 		category_id: null as number | null,
-		filter_type: 'keyword' as 'keyword' | 'topic',
+		filter_type: 'keyword' as 'keyword' | 'topic' | 'mute',
 		filter_value: '',
 		auto_star: true,
 		auto_notify: true,
@@ -1147,6 +1148,7 @@
 			auto_notify: true,
 			enabled: true
 		};
+		filterFormError = '';
 		showFilterDialog = true;
 	}
 
@@ -1161,14 +1163,22 @@
 			auto_notify: filter.auto_notify,
 			enabled: filter.enabled
 		};
+		filterFormError = '';
 		showFilterDialog = true;
 	}
 
 	async function saveFilter() {
 		try {
+			filterFormError = '';
 			if (!filterForm.name.trim() || !filterForm.filter_value.trim()) {
-				toast.error('Name and filter value are required');
+				filterFormError = 'Name and filter value are required';
 				return;
+			}
+
+			const payload = { ...filterForm };
+			if (payload.filter_type === 'mute') {
+				payload.auto_star = false;
+				payload.auto_notify = false;
 			}
 
 			const url = editingFilter ? `/api/filters/${editingFilter.id}` : '/api/filters';
@@ -1177,17 +1187,23 @@
 			const response = await fetch(url, {
 				method,
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(filterForm)
+				body: JSON.stringify(payload)
 			});
 
-			if (!response.ok) throw new Error('Failed to save filter');
+			if (!response.ok) {
+				const error = await response.json().catch(() => null);
+				const message =
+					error?.detail || error?.error || 'Failed to save filter';
+				filterFormError = message;
+				return;
+			}
 
 			toast.success(editingFilter ? 'Filter updated successfully' : 'Filter created successfully');
 			showFilterDialog = false;
 			await loadKeywordFilters();
 		} catch (error) {
 			console.error('Error saving filter:', error);
-			toast.error('Failed to save filter');
+			filterFormError = 'Failed to save filter';
 		}
 	}
 
@@ -2127,8 +2143,14 @@
 																	class="rounded px-2 py-0.5 text-xs {filter.filter_type ===
 																	'keyword'
 																		? 'bg-blue-500/10 text-blue-500'
-																		: 'bg-purple-500/10 text-purple-500'}"
-																	>{filter.filter_type === 'keyword' ? 'Keyword' : 'Topic'}</span
+																		: filter.filter_type === 'mute'
+																			? 'bg-red-500/10 text-red-500'
+																			: 'bg-purple-500/10 text-purple-500'}"
+																	>{filter.filter_type === 'keyword'
+																		? 'Rule'
+																		: filter.filter_type === 'mute'
+																			? 'Mute'
+																			: 'Smart'}</span
 																>
 																{#if filter.category_name}
 																	<span
@@ -2811,34 +2833,56 @@
 				<Select.Root type="single" bind:value={filterForm.filter_type}>
 					<Select.Trigger class="w-full">
 						{filterForm.filter_type === 'keyword'
-							? 'Keyword (Simple text matching)'
-							: 'Topic (AI-powered semantic matching)'}
+							? 'Rule (keyword logic)'
+							: filterForm.filter_type === 'mute'
+								? 'Mute (hide matching articles)'
+								: 'Smart (AI-powered semantic matching)'}
 					</Select.Trigger>
 					<Select.Content>
-						<Select.Item value="keyword">Keyword (Simple text matching)</Select.Item>
-						<Select.Item value="topic">Topic (AI-powered semantic matching)</Select.Item>
+						<Select.Item value="keyword">Rule (keyword logic)</Select.Item>
+						<Select.Item value="mute">Mute (hide matching articles)</Select.Item>
+						<Select.Item value="topic">Smart (AI-powered semantic matching)</Select.Item>
 					</Select.Content>
 				</Select.Root>
 				<p class="mt-1 text-xs text-muted-foreground">
 					{filterForm.filter_type === 'keyword'
-						? 'Matches exact text in article titles and descriptions'
-						: 'Uses AI to match articles semantically related to your topic'}
+						? 'Boolean matching on title + description — matches word forms too (run = running)'
+						: filterForm.filter_type === 'mute'
+							? 'Matching articles are marked read automatically and never notify'
+							: 'Uses AI to match articles semantically related to your topic'}
 				</p>
 			</div>
 
 			<!-- Filter Value -->
 			<div>
 				<label class="mb-1 block text-sm font-medium">
-					{filterForm.filter_type === 'keyword' ? 'Keyword' : 'Topic Description'}
+					{filterForm.filter_type === 'keyword'
+						? 'Rule'
+						: filterForm.filter_type === 'mute'
+							? 'Mute Words'
+							: 'Topic Description'}
 				</label>
-				{#if filterForm.filter_type === 'keyword'}
+				{#if filterForm.filter_type !== 'topic'}
 					<Input
 						type="text"
 						bind:value={filterForm.filter_value}
-						placeholder="e.g., OpenAI, GPT-4, artificial intelligence"
+						placeholder={
+							filterForm.filter_type === 'mute'
+								? 'e.g., ipl OR cricket NOT hockey'
+								: 'e.g., semiconductor AND (india OR cabinet) NOT cricket'
+						}
 					/>
 					<p class="mt-1 text-xs text-muted-foreground">
-						Case-insensitive text that will be searched in article content
+						{#if filterForm.filter_type === 'mute'}
+							Words or logic to hide: <code>ipl</code>, <code>ipl OR cricket</code>,
+							<code>-editorial</code>, <code>"press release"</code>,
+							<code>source:techcrunch</code>
+						{:else}
+							Use <code>AND</code>, <code>OR</code>, <code>NOT</code>, parentheses,
+							<code>"exact phrases"</code>, and fields like
+							<code>title:</code>, <code>source:</code>, <code>category:</code>. Regex
+							escape hatch: <code>re:(sponsored|promoted)</code>
+						{/if}
 					</p>
 				{:else}
 					<textarea
@@ -2848,6 +2892,11 @@
 					></textarea>
 					<p class="mt-1 text-xs text-muted-foreground">
 						Describe the topic you're interested in. Be specific for better AI matching.
+					</p>
+				{/if}
+				{#if filterFormError}
+					<p class="mt-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+						{filterFormError}
 					</p>
 				{/if}
 			</div>
@@ -2884,36 +2933,38 @@
 				</p>
 			</div>
 
-			<!-- Auto-Star Switch -->
-			<div class="flex items-center justify-between rounded-lg border p-4">
-				<div class="space-y-0.5">
-					<label class="cursor-pointer text-sm font-medium">
-						Automatically star matching articles
-					</label>
-					<p class="text-xs text-muted-foreground">
-						Articles that match this filter will be automatically starred
-					</p>
+			<!-- Auto-Star Switch (not applicable to mute filters) -->
+			{#if filterForm.filter_type !== 'mute'}
+				<div class="flex items-center justify-between rounded-lg border p-4">
+					<div class="space-y-0.5">
+						<label class="cursor-pointer text-sm font-medium">
+							Automatically star matching articles
+						</label>
+						<p class="text-xs text-muted-foreground">
+							Articles that match this filter will be automatically starred
+						</p>
+					</div>
+					<Switch.Switch
+						checked={filterForm.auto_star}
+						onCheckedChange={(checked) => (filterForm.auto_star = checked)}
+					/>
 				</div>
-				<Switch.Switch
-					checked={filterForm.auto_star}
-					onCheckedChange={(checked) => (filterForm.auto_star = checked)}
-				/>
-			</div>
 
-			<!-- Auto-Notify Switch -->
-			<div class="flex items-center justify-between rounded-lg border p-4">
-				<div class="space-y-0.5">
-					<label class="cursor-pointer text-sm font-medium"> Send priority alert </label>
-					<p class="text-xs text-muted-foreground">
-						Create a high-priority in-app alert and forward it to your connected channels when a
-						match is found
-					</p>
+				<!-- Auto-Notify Switch -->
+				<div class="flex items-center justify-between rounded-lg border p-4">
+					<div class="space-y-0.5">
+						<label class="cursor-pointer text-sm font-medium"> Send priority alert </label>
+						<p class="text-xs text-muted-foreground">
+							Create a high-priority in-app alert and forward it to your connected channels when a
+							match is found
+						</p>
+					</div>
+					<Switch.Switch
+						checked={filterForm.auto_notify}
+						onCheckedChange={(checked) => (filterForm.auto_notify = checked)}
+					/>
 				</div>
-				<Switch.Switch
-					checked={filterForm.auto_notify}
-					onCheckedChange={(checked) => (filterForm.auto_notify = checked)}
-				/>
-			</div>
+			{/if}
 
 			<!-- Enabled Switch -->
 			<div class="flex items-center justify-between rounded-lg border p-4">

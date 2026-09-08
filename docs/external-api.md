@@ -196,6 +196,7 @@ Returns paginated articles.
       "published_at": "2026-04-16T10:32:00+00:00",
       "category": "Markets",
       "source": "Reuters",
+      "story_group_id": null,
       "starred": false,
       "read": false,
       "has_full_content": true,
@@ -235,6 +236,7 @@ Returns one article with full content.
     "published_at": "2026-04-16T10:32:00+00:00",
       "category": "Markets",
       "source": "Reuters",
+      "story_group_id": null,
       "starred": false,
       "read": false,
       "has_full_content": true,
@@ -254,6 +256,18 @@ Use `has_full_content` to know whether Newsy already has extracted full article 
 
 - `true` — full content is already available in `content`
 - `false` — the article may only have summary or partial content, and you can call the on-demand extraction endpoint
+
+### `story_group_id`
+
+Syndicated copies of the same story (matched by title/description similarity within 48 hours) share a `story_group_id`. `null` means the article is not grouped. Grouping is informational — payloads and stream events are unchanged in shape, and every copy still appears in listings.
+
+### `read` and mute filters
+
+Newsy supports rule filters (boolean keyword logic), mute filters, and AI topic filters. When a **mute** filter matches a new article, the article is still stored and still emitted on `article.created`, but it arrives with `read: true` and **never produces a `notification.created` event**. Consumers that stream all articles should treat unexpected `read: true` items as muted by their operator.
+
+### Keyword search (`q` parameter)
+
+When Newsy runs on the ParadeDB image, `q` on the articles listing uses BM25-ranked full-text matching over `title`, `description`, `source`, and `category`, with English stemming ("running" matches "run"). On vanilla Postgres deployments it falls back to substring matching. Response shapes are identical in both modes.
 
 ---
 

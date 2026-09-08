@@ -80,6 +80,9 @@ from backend import backup_restore  # Import backup/restore/export module
 from backend import database  # Import database module
 from backend import ai_filter  # Import AI filtering module
 from backend import keyword_filter  # Import keyword/topic filtering module
+from backend import story_dedup  # Import same-story grouping module
+from backend import trending  # Import trending topics module
+from backend.story_dedup import canonicalize_url
 from backend import cache  # Import cache module
 from backend import internal_api  # Import internal API for Go scheduler
 from backend import notifications
@@ -928,7 +931,7 @@ async def parse_and_store_rss_feed_initial(
         try:
             for entry in list(feed.entries)[:INITIAL_IMPORT_ENTRY_LIMIT]:
                 title = getattr(entry, "title", "Untitled")
-                link = getattr(entry, "link", "#")
+                link = canonicalize_url(getattr(entry, "link", "#"))
                 description = getattr(entry, "summary", "No description available.")
 
                 thumbnail_url = DEFAULT_THUMBNAIL
@@ -982,6 +985,16 @@ async def parse_and_store_rss_feed_initial(
                     )
                     continue
                 articles_added += 1
+
+                # Group syndicated copies of the same story before filters run.
+                try:
+                    await story_dedup.assign_story_group(
+                        conn, user_id, article_id, title, description
+                    )
+                except Exception as group_err:
+                    logging.warning(
+                        f"Story grouping skipped for article {article_id}: {group_err}"
+                    )
 
                 # Process with AI filter if enabled for this category (only for NEW articles)
                 try:
@@ -1257,7 +1270,7 @@ async def get_articles_for_category_db(
     conn = await get_db_connection()
 
     query = [
-        "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, COALESCE(uas.is_saved, false) AS starred",
+        "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred",
         "FROM articles a",
         'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
         "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
@@ -1303,6 +1316,7 @@ async def get_articles_for_category_db(
             "category": row["category"],
             "content": row["content"],
             "source": row["source"] or "Unknown",
+            "story_group_id": str(row["story_group_id"]) if row["story_group_id"] else None,
             "starred": row["starred"],
         }
         if target_tz:
@@ -1329,7 +1343,7 @@ async def get_all_articles_paginated(
 
     try:
         query = [
-            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, COALESCE(uas.is_saved, false) AS starred",
+            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred",
             "FROM articles a",
             'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
             "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
@@ -1377,6 +1391,7 @@ async def get_all_articles_paginated(
                 "category": row["category"],
                 "content": row["content"],
                 "source": row["source"] or "Unknown",
+                "story_group_id": str(row["story_group_id"]) if row["story_group_id"] else None,
                 "starred": row["starred"],
             }
             if target_tz:
@@ -1559,7 +1574,21 @@ async def startup_event():
     scheduler.add_job(
         build_search_index, "interval", minutes=5
     )  # Update search index every 5 minutes
+
+    async def refresh_trending_job():
+        conn = await get_db_connection()
+        try:
+            await trending.refresh_all_trending(conn)
+        finally:
+            await database.release_db_connection(conn)
+
+    scheduler.add_job(
+        refresh_trending_job, "interval", minutes=60
+    )  # Trending topics hourly
     scheduler.start()
+
+    # First trending pass in the background so the strip has data after startup
+    asyncio.create_task(refresh_trending_job())
 
     # Load and schedule reports
     await reports.load_and_schedule_reports(scheduler)
@@ -1666,29 +1695,52 @@ async def search_articles(
     days: int | None = 30,
     score_threshold: float = None,
 ) -> list:
-    """Search user-owned articles directly in Postgres to avoid cross-user leaks."""
+    """
+    Search user-owned articles. Uses the pg_search bm25 index (stemmed,
+    relevance-ranked) when the extension is available; falls back to
+    ILIKE substring matching otherwise.
+    """
     conn = await get_db_connection()
 
     try:
+        pg_search = await database.pg_search_available()
+        pg_dsl = None
+        if pg_search:
+            from backend.filter_rules import (
+                RuleSyntaxError,
+                compile_rule,
+                parse_rule_lenient,
+            )
+
+            try:
+                pg_dsl = compile_rule(query).dsl
+            except (RuleSyntaxError, ValueError):
+                pg_dsl = parse_rule_lenient(query)
+
         sql = [
-            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.source, COALESCE(uas.is_saved, false) AS starred",
+            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred",
             "FROM articles a",
             'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
             "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
             "WHERE a.user_id = $1",
         ]
+        if pg_dsl:
+            sql[0] += ", paradedb.score(a.id) AS relevance"
 
         params = [user_id]
         if days is not None:
             params.append(datetime.now(IST) - timedelta(days=days))
             sql.append(f"AND a.published_datetime >= ${len(params)}")
 
-        params.append(f"%{query}%")
-        search_param = len(params)
-
-        sql.append(
-            f"AND (a.title ILIKE ${search_param} OR a.description ILIKE ${search_param} OR a.content ILIKE ${search_param} OR a.source ILIKE ${search_param})"
-        )
+        if pg_dsl:
+            params.append(pg_dsl)
+            sql.append(f"AND a @@@ ${len(params)}::varchar")
+        else:
+            params.append(f"%{query}%")
+            search_param = len(params)
+            sql.append(
+                f"AND (a.title ILIKE ${search_param} OR a.description ILIKE ${search_param} OR a.content ILIKE ${search_param} OR a.source ILIKE ${search_param})"
+            )
 
         if category:
             params.append(category)
@@ -1698,7 +1750,10 @@ async def search_articles(
             params.append(feed_url)
             sql.append(f"AND f.url = ${len(params)}")
 
-        sql.append("ORDER BY a.published_datetime DESC LIMIT 200")
+        if pg_dsl:
+            sql.append("ORDER BY paradedb.score(a.id) DESC LIMIT 200")
+        else:
+            sql.append("ORDER BY a.published_datetime DESC LIMIT 200")
         rows = await conn.fetch("\n".join(sql), *params)
 
         return [
@@ -1714,7 +1769,10 @@ async def search_articles(
                 "category": row["category"],
                 "source": row["source"],
                 "starred": row["starred"],
-                "search_score": None,
+                "story_group_id": str(row["story_group_id"])
+                if row["story_group_id"]
+                else None,
+                "search_score": row.get("relevance"),
             }
             for row in rows
         ]
@@ -3343,7 +3401,7 @@ async def get_filters(request: Request, category_id: int = None):
 
 @app.post("/api/filters")
 async def create_filter(request: Request):
-    """Create a new keyword or topic filter."""
+    """Create a keyword (rule), topic (AI), or mute filter."""
     try:
         user = require_request_user(request)
         body = await request.json()
@@ -3360,10 +3418,23 @@ async def create_filter(request: Request):
                 {"error": "Name and filter value are required"}, status_code=400
             )
 
-        if filter_type not in ["keyword", "topic"]:
+        if filter_type not in ["keyword", "topic", "mute"]:
             return JSONResponse(
-                {"error": "Filter type must be 'keyword' or 'topic'"}, status_code=400
+                {"error": "Filter type must be 'keyword', 'topic', or 'mute'"},
+                status_code=400,
             )
+
+        # Mute filters only hide — no starring or notifications.
+        if filter_type == "mute":
+            auto_star = False
+            auto_notify = False
+
+        # Rules compile to a pg_search query at save time so syntax errors
+        # surface immediately instead of silently matching nothing.
+        try:
+            query_dsl = _compile_filter_query(filter_type, filter_value)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
         conn = await get_db_connection()
 
@@ -3382,8 +3453,8 @@ async def create_filter(request: Request):
         filter_id = await conn.fetchval(
             """
             INSERT INTO article_filters 
-            (user_id, name, category_id, filter_type, filter_value, auto_star, auto_notify, enabled)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            (user_id, name, category_id, filter_type, filter_value, auto_star, auto_notify, enabled, query_dsl)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             RETURNING id
         """,
             user["id"],
@@ -3394,6 +3465,7 @@ async def create_filter(request: Request):
             auto_star,
             auto_notify,
             enabled,
+            query_dsl,
         )
 
         await database.release_db_connection(conn)
@@ -3406,9 +3478,22 @@ async def create_filter(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _compile_filter_query(filter_type: str, filter_value: str) -> str | None:
+    """
+    Compile a keyword/mute rule into its pg_search query string.
+    Topic (AI) filters use the raw text. Raises ValueError with a
+    user-facing message when the rule syntax is invalid.
+    """
+    if filter_type == "topic":
+        return None
+    from backend.filter_rules import compile_rule
+
+    return compile_rule(filter_value).dsl
+
+
 @app.put("/api/filters/{filter_id}")
 async def update_filter(filter_id: int, request: Request):
-    """Update an existing filter."""
+    """Update an existing filter (value, flags, and optionally its type)."""
     try:
         user = require_request_user(request)
         body = await request.json()
@@ -3417,6 +3502,7 @@ async def update_filter(filter_id: int, request: Request):
         auto_star = body.get("auto_star", True)
         auto_notify = body.get("auto_notify", True)
         enabled = body.get("enabled", True)
+        filter_type = body.get("filter_type")  # optional; keep existing when absent
 
         if not name or not filter_value:
             return JSONResponse(
@@ -3425,18 +3511,46 @@ async def update_filter(filter_id: int, request: Request):
 
         conn = await get_db_connection()
 
+        existing = await conn.fetchrow(
+            "SELECT filter_type FROM article_filters WHERE id = $1 AND user_id = $2",
+            filter_id,
+            user["id"],
+        )
+        if not existing:
+            await database.release_db_connection(conn)
+            return JSONResponse({"error": "Filter not found"}, status_code=404)
+
+        effective_type = filter_type if filter_type else existing["filter_type"]
+        if effective_type not in ["keyword", "topic", "mute"]:
+            await database.release_db_connection(conn)
+            return JSONResponse(
+                {"error": "Filter type must be 'keyword', 'topic', or 'mute'"},
+                status_code=400,
+            )
+        if effective_type == "mute":
+            auto_star = False
+            auto_notify = False
+
+        try:
+            query_dsl = _compile_filter_query(effective_type, filter_value)
+        except ValueError as exc:
+            await database.release_db_connection(conn)
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
         result = await conn.execute(
             """
             UPDATE article_filters 
             SET name = $1, filter_value = $2, auto_star = $3, auto_notify = $4, 
-                enabled = $5, updated_at = CURRENT_TIMESTAMP
-            WHERE id = $6 AND user_id = $7
+                enabled = $5, filter_type = $6, query_dsl = $7, updated_at = CURRENT_TIMESTAMP
+            WHERE id = $8 AND user_id = $9
         """,
             name,
             filter_value,
             auto_star,
             auto_notify,
             enabled,
+            effective_type,
+            query_dsl,
             filter_id,
             user["id"],
         )
@@ -3449,6 +3563,25 @@ async def update_filter(filter_id: int, request: Request):
         return JSONResponse(content={"message": "Filter updated successfully"})
     except Exception as e:
         logging.error(f"Error updating filter: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/trending")
+async def get_trending_topics(request: Request, category: str = None, limit: int = 12):
+    """Trending terms in the user's recent articles, for the feeds-page strip."""
+    try:
+        user = require_request_user(request)
+        conn = await get_db_connection()
+        try:
+            items = await trending.get_trending(
+                conn, user["id"], (category or "").strip() or None,
+                max(1, min(limit, 30)),
+            )
+        finally:
+            await database.release_db_connection(conn)
+        return JSONResponse({"items": items})
+    except Exception as e:
+        logging.error(f"Error fetching trending topics: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

@@ -20,6 +20,8 @@ import asyncio
 from backend.config import Config
 from backend import database, ai_filter, keyword_filter, cache, notifications
 from backend.notification_templates import compose_batch_alert
+from backend import story_dedup
+from backend.story_dedup import canonicalize_url
 from backend.feed_ingestion import POLL_ENTRY_SCAN_LIMIT, get_entry_timestamp
 from backend.youtube_embed import convert_links_to_embeds
 
@@ -286,7 +288,7 @@ async def parse_and_store_rss_feed(
 
             for entry in list(feed.entries)[:POLL_ENTRY_SCAN_LIMIT]:
                 title = getattr(entry, "title", "Untitled")
-                link = getattr(entry, "link", "#")
+                link = canonicalize_url(getattr(entry, "link", "#"))
                 description = getattr(entry, "summary", "No description available.")
 
                 # Extract thumbnail
@@ -364,6 +366,15 @@ async def parse_and_store_rss_feed(
 
                 articles_added += 1
                 logger.info(f"Added article: {title}")
+
+                # Group syndicated copies of the same story before any
+                # filter/notification processing runs.
+                try:
+                    await story_dedup.assign_story_group(
+                        conn, user_id, article_id, title, description
+                    )
+                except Exception as e:
+                    logger.warning(f"Story grouping skipped for article {article_id}: {e}")
 
                 # Add to new articles list for batched notification
                 new_articles.append(
