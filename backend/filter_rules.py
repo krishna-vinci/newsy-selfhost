@@ -406,10 +406,46 @@ def _has_positive_term(node, under_not: bool = False) -> bool:
     return False
 
 
-def compile_rule(value: str) -> CompiledRule:
+def _negation_field_terms(node, out: list) -> None:
+    """Expand a negand into per-field negated terms (pg_search pure negation
+    only parses after a match-all `*`, and per-field negations are the
+    empirically verified form)."""
+    if isinstance(node, Term):
+        if node.field:
+            out.append(f"-{node.field}:{node.text.lower()}")
+        else:
+            out.append(f"-title:{node.text.lower()}")
+            out.append(f"-description:{node.text.lower()}")
+    elif isinstance(node, Phrase):
+        quoted = '"' + " ".join(_WORD_RE.findall(node.text.lower())) + '"'
+        if node.field:
+            out.append(f"-{node.field}:{quoted}")
+        else:
+            out.append(f"-title:{quoted}")
+            out.append(f"-description:{quoted}")
+    elif isinstance(node, (And, Or)):
+        for child in node.children:
+            _negation_field_terms(child, out)
+    # Regex negands are rejected by validation before we get here.
+
+
+def _collect_negations(node, out: list) -> None:
+    """Collect every negand of the AST's NOT nodes into `out`."""
+    if isinstance(node, Not):
+        _negation_field_terms(node.child, out)
+    elif isinstance(node, (And, Or)):
+        for child in node.children:
+            _collect_negations(child, out)
+
+
+def compile_rule(value: str, allow_pure_negation: bool = False) -> CompiledRule:
     """
     Parse a user rule. Raises RuleSyntaxError (a ValueError) with a
     human-readable message on any syntax problem.
+
+    allow_pure_negation renders exclusion-only rules (e.g. `-cricket`) as a
+    pg_search match-all plus per-field negations — used by keep-only filters,
+    where "everything except" is the point.
     """
     ast = _Parser(_lex(value or "")).parse()
     _validate_regex_placement(ast)
@@ -421,10 +457,15 @@ def compile_rule(value: str) -> CompiledRule:
     if dsl is None and regex_fn is None:
         raise RuleSyntaxError("Rule matches nothing — add at least one term.")
     if dsl is not None and not _has_positive_term(dsl_ast):
-        raise RuleSyntaxError(
-            "Rule needs at least one positive term — a rule of only exclusions "
-            "(-word) would match nothing."
-        )
+        negations: list[str] = []
+        _collect_negations(dsl_ast, negations)
+        if allow_pure_negation and negations:
+            dsl = "* " + " ".join(negations)
+        else:
+            raise RuleSyntaxError(
+                "Rule needs at least one positive term — a rule of only exclusions "
+                "(-word) would match nothing."
+            )
     return CompiledRule(dsl=dsl, regex_fn=regex_fn, regexes=regexes)
 
 
@@ -441,3 +482,60 @@ def parse_rule_lenient(value: str) -> Optional[str]:
     return " AND ".join(
         f"(title:{w.lower()} OR description:{w.lower()})" for w in words
     )
+
+
+# --------------------------------------------------------------------------
+# Pure helpers shared by search/filter pipelines (kept here so they stay
+# unit-testable without the full app import chain)
+# --------------------------------------------------------------------------
+
+FUZZY_MIN_TOKEN_LEN = 4
+# Shared with main.py and the external API: the exact search retries once at
+# this edit distance when it returns fewer than this many hits.
+FUZZY_TRIGGER_RESULTS = 3
+FUZZY_DISTANCE = 1
+
+
+def split_search_query(query: str) -> tuple[list[str], str]:
+    """
+    Split a rule query into fuzzy-eligible loose tokens and the residual text.
+    Loose tokens: bare, non-negated, non-fielded, non-quoted words of >=4 chars.
+    Everything else (phrases, field:term, re:(...), operators, parens) is kept
+    verbatim in the residual so exact semantics survive the fuzzy retry.
+    """
+    loose: list[str] = []
+    residual_pieces: list[str] = []
+    for piece in re.findall(r'"[^"]*"|\S+', query):
+        word = piece.strip("()").lower()
+        is_loose = (
+            not piece.startswith('"')
+            and ":" not in piece
+            and not piece.startswith("-")
+            and word not in ("and", "or", "not")
+            and word.isalnum()
+            and len(word) >= FUZZY_MIN_TOKEN_LEN
+        )
+        if is_loose:
+            loose.append(word)
+        else:
+            residual_pieces.append(piece)
+    return loose, " ".join(residual_pieces)
+
+
+# Kept as an alias for internal callers that predate the public name.
+_split_search_query = split_search_query
+
+
+def evaluate_keep_cull(keep_filter_count: int, keep_matched: bool) -> str:
+    """
+    Pure decision core for keep-only (inverse mute) filters.
+
+    Returns:
+        "pass" — no keep filters in scope: run the normal pipeline.
+        "keep" — keep filters exist and the article matched one: record, run
+                 the normal pipeline (mute still beats keep downstream).
+        "cull" — keep filters exist and nothing matched: silently mark read.
+    """
+    if keep_filter_count <= 0:
+        return "pass"
+    return "keep" if keep_matched else "cull"

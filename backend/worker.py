@@ -411,6 +411,7 @@ async def parse_and_store_rss_feed(
                         category_id,
                         source_name,
                         conn,
+                        feed_id=feed_id,
                     )
                 except Exception as e:
                     logger.warning(

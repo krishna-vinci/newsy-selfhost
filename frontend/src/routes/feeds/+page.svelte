@@ -78,6 +78,7 @@
 		category: string;
 		story_group_id?: string | null;
 		is_read?: boolean;
+		reasons?: string[];
 	};
 	type Category = {
 		category: string;
@@ -104,6 +105,9 @@
 	let hideReadArticles = $state<boolean>(false);
 	let readStatuses = $state<Record<string, boolean>>({});
 	let viewType = $state<'standard' | 'ai'>('standard');
+	let sortMode = $state<'latest' | 'for_you'>('latest');
+	let fuzzyUsed = $state<boolean>(false);
+	let fuzzyOnly = $state<boolean>(false);
 
 	// Pagination state
 	let allArticles = $state<FeedItem[]>([]);
@@ -321,8 +325,8 @@
 		selectedArticle = article;
 		modalOpen = true;
 		loadArticleContent(article.link);
-		// Mark as read when viewing
-		markAsRead([article.link]);
+		// Mark as read when viewing — a genuine open, recorded for For-you ranking
+		markAsRead([article.link], true);
 	}
 
 	function handleCategorySelect(category: string) {
@@ -415,6 +419,18 @@
 		await loadInitialArticles();
 	}
 
+	async function toggleSortMode(mode: 'latest' | 'for_you') {
+		if (sortMode === mode) return;
+		sortMode = mode;
+		await loadInitialArticles();
+	}
+
+	function handleSavedSearchSelect(queryText: string) {
+		// Saved searches are launchers: fill the search box and run it.
+		searchQuery = queryText;
+		performSearch(queryText);
+	}
+
 	async function loadInitialArticles() {
 		// Reset pagination state
 		currentOffset = 0;
@@ -427,10 +443,14 @@
 		const searchParam = searchQuery.trim() ? `&q=${encodeURIComponent(searchQuery)}` : '';
 		const starredParam = isStarredViewActive ? '&starred_only=true' : '';
 		const viewParam = `&view=${viewType}`;
+		const sortParam =
+			sortMode === 'for_you' && !searchQuery.trim() && !isStarredViewActive
+				? '&sort=for_you'
+				: '';
 
 		try {
 			const response = await fetch(
-				`/api/feeds?limit=${INITIAL_LOAD}&offset=0${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}`
+				`/api/feeds?limit=${INITIAL_LOAD}&offset=0${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}${sortParam}`
 			);
 			if (!response.ok) throw new Error('Failed to fetch feeds');
 
@@ -442,6 +462,8 @@
 				totalArticles = data.total;
 				hasMore = data.has_more;
 				currentOffset = INITIAL_LOAD;
+				fuzzyUsed = data.fuzzy_used === true;
+				fuzzyOnly = data.fuzzy_only === true;
 				console.log('[LazyLoad] Initial load:', {
 					loaded: data.articles.length,
 					total: data.total,
@@ -480,10 +502,14 @@
 		const searchParam = searchQuery.trim() ? `&q=${encodeURIComponent(searchQuery)}` : '';
 		const starredParam = isStarredViewActive ? '&starred_only=true' : '';
 		const viewParam = `&view=${viewType}`;
+		const sortParam =
+			sortMode === 'for_you' && !searchQuery.trim() && !isStarredViewActive
+				? '&sort=for_you'
+				: '';
 
 		try {
 			const response = await fetch(
-				`/api/feeds?limit=${LOAD_MORE_SIZE}&offset=${currentOffset}${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}`
+				`/api/feeds?limit=${LOAD_MORE_SIZE}&offset=${currentOffset}${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}${sortParam}`
 			);
 			if (!response.ok) throw new Error('Failed to fetch more articles');
 
@@ -605,7 +631,7 @@
 		}
 	}
 
-	async function markAsRead(links: string[]) {
+	async function markAsRead(links: string[], opened = false) {
 		if (links.length === 0) return;
 
 		try {
@@ -619,7 +645,7 @@
 			const response = await fetch('/api/articles/mark-as-read', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ links })
+				body: JSON.stringify({ links, opened })
 			});
 
 			if (!response.ok) {
@@ -1100,6 +1126,7 @@
 			onCategorySelect={handleCategorySelect}
 			onFeedSelect={handleFeedSelect}
 			onconfigchanged={handleConfigChanged}
+			onSavedSearchSelect={handleSavedSearchSelect}
 		/>
 
 		<!-- Main Content -->
@@ -1185,6 +1212,32 @@
 									</Button>
 								{/if}
 
+								<!-- Sort: Latest | For you -->
+								<div
+									class="flex items-center gap-0.5 rounded-lg border p-0.5 {isStarredViewActive
+										? 'opacity-50'
+										: ''}"
+								>
+									<Button
+										variant={sortMode === 'latest' ? 'secondary' : 'ghost'}
+										size="sm"
+										class="h-7 px-2.5 text-xs"
+										onclick={() => toggleSortMode('latest')}
+									>
+										Latest
+									</Button>
+									<Button
+										variant={sortMode === 'for_you' ? 'secondary' : 'ghost'}
+										size="sm"
+										class="h-7 px-2.5 text-xs"
+										disabled={isStarredViewActive}
+										title="Personalized ranking from your reads, saves and trending topics"
+										onclick={() => toggleSortMode('for_you')}
+									>
+										For you
+									</Button>
+								</div>
+
 								<!-- Starred View Toggle -->
 								<Button
 									variant={isStarredViewActive ? 'default' : 'outline'}
@@ -1263,6 +1316,22 @@
 						</div>
 						<Separator />
 					</div>
+
+					<!-- Fuzzy match notice -->
+					{#if isSearchMode && fuzzyUsed}
+						<div
+							class="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm {fuzzyOnly
+								? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+								: 'border-border bg-muted/30 text-muted-foreground'}"
+						>
+							<Sparkles class="size-4 shrink-0" />
+							{#if fuzzyOnly}
+								<span>No exact matches — showing close matches for "{searchQuery}"</span>
+							{:else}
+								<span>Including close matches for "{searchQuery}"</span>
+							{/if}
+						</div>
+					{/if}
 
 					<!-- Trending strip -->
 					{#if trendingItems.length > 0 && !isSearchMode && !isStarredViewActive}
@@ -1378,6 +1447,17 @@
 													>
 												</div>
 												<h3 class="mt-2 line-clamp-2 text-lg leading-tight">{article.title}</h3>
+												{#if sortMode === 'for_you' && article.reasons?.length}
+													<div class="mt-1.5 flex flex-wrap gap-1.5">
+														{#each article.reasons.slice(0, 2) as reason (reason)}
+															<span
+																class="rounded-full border border-primary/25 bg-primary/5 px-2 py-0.5 text-[10px] font-medium text-primary"
+															>
+																{reason}
+															</span>
+														{/each}
+													</div>
+												{/if}
 												{#if article.description}
 													<p class="mt-1 line-clamp-3 text-sm text-muted-foreground">
 														{article.description}

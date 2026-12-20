@@ -635,30 +635,7 @@ async def list_report_files(request: Request):
     """List all generated report files"""
     try:
         user = require_request_user(request)
-        files = []
-        for filepath in get_user_reports_dir(user["id"]).glob("report_*.md"):
-            # Parse filename: report_{category}_{type}_{timestamp}.md
-            parts = filepath.stem.split("_")
-            if len(parts) >= 4:
-                category = parts[1]
-                report_type = parts[2]
-                timestamp = "_".join(parts[3:])
-
-                stat = filepath.stat()
-                files.append(
-                    {
-                        "filename": filepath.name,
-                        "category": category,
-                        "report_type": report_type,
-                        "generated_at": timestamp,
-                        "file_size": stat.st_size,
-                        "path": str(filepath),
-                    }
-                )
-
-        # Sort by generated_at descending (newest first)
-        files.sort(key=lambda x: x["generated_at"], reverse=True)
-
+        files = list_user_report_files(user["id"])
         return JSONResponse(content=files)
 
     except Exception as e:
@@ -666,20 +643,71 @@ async def list_report_files(request: Request):
         raise HTTPException(status_code=500, detail="Failed to list reports")
 
 
+def list_user_report_files(user_id: int) -> List[Dict[str, Any]]:
+    """Metadata for every generated report file of one user, newest first.
+
+    Shared by the reports router and the external API."""
+    files = []
+    for filepath in get_user_reports_dir(user_id).glob("report_*.md"):
+        # Parse filename: report_{category}_{type}_{timestamp}.md
+        parts = filepath.stem.split("_")
+        if len(parts) >= 4:
+            category = parts[1]
+            report_type = parts[2]
+            timestamp = "_".join(parts[3:])
+
+            stat = filepath.stat()
+            files.append(
+                {
+                    "filename": filepath.name,
+                    "category": category,
+                    "report_type": report_type,
+                    "generated_at": timestamp,
+                    "file_size": stat.st_size,
+                    "path": str(filepath),
+                }
+            )
+
+    # Sort by generated_at descending (newest first)
+    files.sort(key=lambda x: x["generated_at"], reverse=True)
+    return files
+
+
+def resolve_report_file_path(user_id: int, filename: str) -> Path:
+    """Validate a report filename and resolve it inside the user's reports dir.
+
+    Same path-safety rules as the download endpoint (report_*.md format, no
+    traversal segments). Raises ValueError with a client-facing message for
+    invalid names."""
+    if not filename.startswith("report_") or not filename.endswith(".md"):
+        raise ValueError("Invalid filename format")
+
+    # Check for directory traversal attempts
+    if ".." in filename or "/" in filename or "\\" in filename:
+        raise ValueError("Invalid filename")
+
+    return get_user_reports_dir(user_id) / filename
+
+
+def read_report_content(user_id: int, filename: str) -> Optional[str]:
+    """Markdown text of one report file, or None when it does not exist.
+
+    Raises ValueError for invalid filenames (see resolve_report_file_path)."""
+    filepath = resolve_report_file_path(user_id, filename)
+    if not filepath.exists() or not filepath.is_file():
+        return None
+    return filepath.read_text(encoding="utf-8")
+
+
 @router.get("/download/{filename}")
 async def download_report(filename: str, request: Request):
     """Download a specific report file"""
     try:
         user = require_request_user(request)
-        # Validate filename - must be report_*.md format
-        if not filename.startswith("report_") or not filename.endswith(".md"):
-            raise HTTPException(status_code=400, detail="Invalid filename format")
-
-        # Check for directory traversal attempts
-        if ".." in filename or "/" in filename or "\\" in filename:
-            raise HTTPException(status_code=400, detail="Invalid filename")
-
-        filepath = get_user_reports_dir(user["id"]) / filename
+        try:
+            filepath = resolve_report_file_path(user["id"], filename)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
         if not filepath.exists() or not filepath.is_file():
             raise HTTPException(status_code=404, detail="Report file not found")

@@ -201,7 +201,7 @@ async def get_trending(
             FROM trending_topics
             WHERE user_id = $1
             ORDER BY term, article_count DESC
-            LIMIT $3
+            LIMIT $2
             """,
             user_id,
             limit,

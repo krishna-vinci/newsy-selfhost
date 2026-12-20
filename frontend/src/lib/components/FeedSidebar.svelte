@@ -20,6 +20,7 @@
 		KeyRound,
 		Pencil,
 		Trash2,
+		Search,
 		Settings,
 		Send,
 		GripVertical,
@@ -82,6 +83,7 @@
 	type ExternalApiConfig = {
 		enabled: boolean;
 		sse_enabled: boolean;
+		write_enabled: boolean;
 		public_base_url: string | null;
 		endpoints: {
 			categories: string;
@@ -113,12 +115,14 @@
 		onCategorySelect = () => {},
 		onFeedSelect = () => {},
 		onconfigchanged = () => {},
+		onSavedSearchSelect = () => {},
 		selectedCategory = 'all',
 		selectedFeedUrl = null
 	}: {
 		onCategorySelect?: (category: string) => void;
 		onFeedSelect?: (feedUrl: string, feedName: string) => void;
 		onconfigchanged?: () => void;
+		onSavedSearchSelect?: (queryText: string) => void;
 		selectedCategory?: string;
 		selectedFeedUrl?: string | null;
 	} = $props();
@@ -209,17 +213,31 @@
 	let filterForm = $state({
 		name: '',
 		category_id: null as number | null,
+		feed_id: null as number | null,
+		mode: 'mute' as 'mute' | 'keep',
 		filter_type: 'keyword' as 'keyword' | 'topic' | 'mute',
 		filter_value: '',
 		auto_star: true,
 		auto_notify: true,
 		enabled: true
 	});
+
+	// Saved searches ("Searches" section in the sidebar)
+	let savedSearches = $state<any[]>([]);
+	let showSearchDialog = $state(false);
+	let editingSearch = $state<any | null>(null);
+	let searchFormError = $state('');
+	let searchForm = $state({ name: '', query_text: '' });
 	let aiFilterSubTab = $state('prompt');
 
 	// Derived
 	const categories = $derived(Object.keys(feedConfig));
 	const categoryOptions = $derived(categories.map((cat) => ({ value: cat, label: cat })));
+	const allFeedsFlat = $derived(
+		Object.entries(feedConfig).flatMap(([cat, feeds]) =>
+			feeds.map((f) => ({ ...f, category: cat }))
+		)
+	);
 
 	// Functions
 	async function loadFeedConfig() {
@@ -615,10 +633,11 @@
 			const response = await fetch('/api/external/config', {
 				method: 'PUT',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					enabled: externalApiConfig.enabled,
-					sse_enabled: externalApiConfig.sse_enabled
-				})
+			body: JSON.stringify({
+				enabled: externalApiConfig.enabled,
+				sse_enabled: externalApiConfig.sse_enabled,
+				write_enabled: externalApiConfig.write_enabled
+			})
 			});
 
 			if (!response.ok) {
@@ -1142,6 +1161,8 @@
 		filterForm = {
 			name: '',
 			category_id: null,
+			feed_id: null,
+			mode: 'mute',
 			filter_type: 'keyword',
 			filter_value: '',
 			auto_star: true,
@@ -1157,6 +1178,8 @@
 		filterForm = {
 			name: filter.name,
 			category_id: filter.category_id,
+			feed_id: filter.feed_id ?? null,
+			mode: filter.mode === 'keep' ? 'keep' : 'mute',
 			filter_type: filter.filter_type,
 			filter_value: filter.filter_value,
 			auto_star: filter.auto_star,
@@ -1175,10 +1198,13 @@
 				return;
 			}
 
-			const payload = { ...filterForm };
+			const payload: any = { ...filterForm };
 			if (payload.filter_type === 'mute') {
 				payload.auto_star = false;
 				payload.auto_notify = false;
+			} else {
+				// Keep-mode is a mute-type behavior
+				payload.mode = 'mute';
 			}
 
 			const url = editingFilter ? `/api/filters/${editingFilter.id}` : '/api/filters';
@@ -1204,6 +1230,84 @@
 		} catch (error) {
 			console.error('Error saving filter:', error);
 			filterFormError = 'Failed to save filter';
+		}
+	}
+
+	// Saved search functions
+	async function loadSavedSearches() {
+		try {
+			const response = await fetch('/api/saved-searches');
+			if (!response.ok) throw new Error('Failed to load saved searches');
+			const data = await response.json();
+			savedSearches = data.saved_searches ?? [];
+		} catch (error) {
+			console.error('Error loading saved searches:', error);
+		}
+	}
+
+	function openAddSearchDialog() {
+		editingSearch = null;
+		searchForm = { name: '', query_text: '' };
+		searchFormError = '';
+		showSearchDialog = true;
+	}
+
+	function openEditSearchDialog(search: any) {
+		editingSearch = search;
+		searchForm = { name: search.name, query_text: search.query_text };
+		searchFormError = '';
+		showSearchDialog = true;
+	}
+
+	async function saveSearch() {
+		try {
+			searchFormError = '';
+			if (!searchForm.name.trim() || !searchForm.query_text.trim()) {
+				searchFormError = 'Name and query are required';
+				return;
+			}
+
+			const url = editingSearch ? `/api/saved-searches/${editingSearch.id}` : '/api/saved-searches';
+			const method = editingSearch ? 'PUT' : 'POST';
+
+			const response = await fetch(url, {
+				method,
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(searchForm)
+			});
+
+			if (!response.ok) {
+				const error = await response.json().catch(() => null);
+				searchFormError = error?.detail || error?.error || 'Failed to save search';
+				return;
+			}
+
+			toast.success(editingSearch ? 'Search updated' : 'Search saved');
+			showSearchDialog = false;
+			await loadSavedSearches();
+		} catch (error) {
+			console.error('Error saving search:', error);
+			searchFormError = 'Failed to save search';
+		}
+	}
+
+	async function deleteSavedSearch(searchId: number) {
+		if (!confirm('Delete this saved search?')) return;
+		try {
+			const response = await fetch(`/api/saved-searches/${searchId}`, { method: 'DELETE' });
+			if (!response.ok) throw new Error('Failed to delete search');
+			toast.success('Search deleted');
+			await loadSavedSearches();
+		} catch (error) {
+			console.error('Error deleting search:', error);
+			toast.error('Failed to delete search');
+		}
+	}
+
+	function runSavedSearch(search: any) {
+		onSavedSearchSelect(search.query_text);
+		if (sidebar.isMobile) {
+			sidebar.setOpenMobile(false);
 		}
 	}
 
@@ -1435,6 +1539,7 @@
 	// Lifecycle
 	onMount(() => {
 		loadFeedConfig();
+		loadSavedSearches();
 		loadCategories(); // Load categories to get counts
 		loadNotificationPreferences();
 		browserPushSupportMessage = getBrowserPushSupportMessage();
@@ -1475,6 +1580,69 @@
 						<span class="font-semibold">All Categories</span>
 					</Sidebar.MenuButton>
 				</Sidebar.MenuItem>
+			</Sidebar.Menu>
+		</Sidebar.Group>
+
+		<!-- Saved Searches -->
+		<Sidebar.Group class="py-1">
+			<Sidebar.GroupLabel class="px-2 py-1">
+				<div class="flex w-full items-center justify-between">
+					<span class="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+						<Search class="size-3.5" /> Searches
+					</span>
+					<button
+						type="button"
+						class="flex h-5 w-5 items-center justify-center rounded hover:bg-accent"
+						aria-label="New saved search"
+						title="New saved search"
+						onclick={openAddSearchDialog}
+					>
+						<Plus class="size-3.5" />
+					</button>
+				</div>
+			</Sidebar.GroupLabel>
+			<Sidebar.Menu>
+				{#each savedSearches as search (search.id)}
+					<Sidebar.MenuItem>
+						<div class="group flex items-center gap-1">
+							<Sidebar.MenuButton
+								onclick={() => runSavedSearch(search)}
+								class="min-w-0 flex-1 py-1"
+								title={search.query_text}
+							>
+								<span class="truncate text-sm">{search.name}</span>
+							</Sidebar.MenuButton>
+							{#if search.unread_count > 0}
+								<span
+									class="shrink-0 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary group-hover:hidden"
+								>
+									{search.unread_count}
+								</span>
+							{/if}
+							<div class="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+								<button
+									type="button"
+									class="flex h-5 w-5 items-center justify-center rounded hover:bg-accent"
+									aria-label="Edit search"
+									onclick={() => openEditSearchDialog(search)}
+								>
+									<Pencil class="size-3" />
+								</button>
+								<button
+									type="button"
+									class="flex h-5 w-5 items-center justify-center rounded text-destructive hover:bg-accent"
+									aria-label="Delete search"
+									onclick={() => deleteSavedSearch(search.id)}
+								>
+									<Trash2 class="size-3" />
+								</button>
+							</div>
+						</div>
+					</Sidebar.MenuItem>
+				{/each}
+				{#if savedSearches.length === 0}
+					<div class="px-2 py-1 text-xs text-muted-foreground">No saved searches yet</div>
+				{/if}
 			</Sidebar.Menu>
 		</Sidebar.Group>
 
@@ -2144,12 +2312,16 @@
 																	'keyword'
 																		? 'bg-blue-500/10 text-blue-500'
 																		: filter.filter_type === 'mute'
-																			? 'bg-red-500/10 text-red-500'
+																			? filter.mode === 'keep'
+																				? 'bg-amber-500/10 text-amber-500'
+																				: 'bg-red-500/10 text-red-500'
 																			: 'bg-purple-500/10 text-purple-500'}"
 																	>{filter.filter_type === 'keyword'
 																		? 'Rule'
 																		: filter.filter_type === 'mute'
-																			? 'Mute'
+																			? filter.mode === 'keep'
+																				? 'Keep'
+																				: 'Mute'
 																			: 'Smart'}</span
 																>
 																{#if filter.category_name}
@@ -2161,6 +2333,13 @@
 																	<span
 																		class="rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground"
 																		>Global</span
+																	>
+																{/if}
+																{#if filter.feed_name}
+																	<span
+																		class="truncate rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground"
+																		title="Scoped to this feed"
+																		>{filter.feed_name}</span
 																	>
 																{/if}
 																{#if filter.enabled}
@@ -2452,6 +2631,7 @@
 											externalApiConfig = {
 												enabled: checked,
 												sse_enabled: checked ? externalApiConfig.sse_enabled : false,
+												write_enabled: checked ? externalApiConfig.write_enabled : false,
 												public_base_url: externalApiConfig.public_base_url,
 												endpoints: externalApiConfig.endpoints,
 												auth: externalApiConfig.auth
@@ -2477,6 +2657,33 @@
 													externalApiConfig = {
 														enabled: externalApiConfig.enabled,
 														sse_enabled: checked,
+														write_enabled: externalApiConfig.write_enabled,
+														public_base_url: externalApiConfig.public_base_url,
+														endpoints: externalApiConfig.endpoints,
+														auth: externalApiConfig.auth
+													};
+												}}
+											/>
+										</div>
+									</div>
+
+									<div class="rounded-md border p-3">
+										<div class="flex items-center justify-between gap-3">
+											<div>
+												<p class="text-sm font-medium">Allow write operations</p>
+												<p class="mt-1 text-xs text-muted-foreground">
+													Star and mark-read from external clients
+												</p>
+											</div>
+											<Switch.Switch
+												checked={externalApiConfig.write_enabled}
+												disabled={!externalApiConfig.enabled}
+												onCheckedChange={(checked) => {
+													if (!externalApiConfig) return;
+													externalApiConfig = {
+														enabled: externalApiConfig.enabled,
+														sse_enabled: externalApiConfig.sse_enabled,
+														write_enabled: checked,
 														public_base_url: externalApiConfig.public_base_url,
 														endpoints: externalApiConfig.endpoints,
 														auth: externalApiConfig.auth
@@ -2853,13 +3060,39 @@
 				</p>
 			</div>
 
+			<!-- Mute/Keep Mode (mute-type filters only) -->
+			{#if filterForm.filter_type === 'mute'}
+				<div>
+					<label class="mb-1 block text-sm font-medium">Behavior</label>
+					<Select.Root type="single" bind:value={filterForm.mode}>
+						<Select.Trigger class="w-full">
+							{filterForm.mode === 'keep'
+								? 'Keep only matching articles'
+								: 'Mute matching articles'}
+						</Select.Trigger>
+						<Select.Content>
+							<Select.Item value="mute">Mute matching articles</Select.Item>
+							<Select.Item value="keep">Keep only matching articles</Select.Item>
+						</Select.Content>
+					</Select.Root>
+					<p class="mt-1 text-xs text-muted-foreground">
+						{#if filterForm.mode === 'keep'}
+							Inverse mute: within this filter's scope, articles NOT matching are marked read
+							silently. Pure exclusions like <code>-cricket</code> become "everything except".
+						{:else}
+							Matching articles are marked read automatically and never notify
+						{/if}
+					</p>
+				</div>
+			{/if}
+
 			<!-- Filter Value -->
 			<div>
 				<label class="mb-1 block text-sm font-medium">
 					{filterForm.filter_type === 'keyword'
 						? 'Rule'
 						: filterForm.filter_type === 'mute'
-							? 'Mute Words'
+							? (filterForm.mode === 'keep' ? 'Keep Rule' : 'Mute Words')
 							: 'Topic Description'}
 				</label>
 				{#if filterForm.filter_type !== 'topic'}
@@ -2874,7 +3107,7 @@
 					/>
 					<p class="mt-1 text-xs text-muted-foreground">
 						{#if filterForm.filter_type === 'mute'}
-							Words or logic to hide: <code>ipl</code>, <code>ipl OR cricket</code>,
+							Words or logic: <code>ipl</code>, <code>ipl OR cricket</code>,
 							<code>-editorial</code>, <code>"press release"</code>,
 							<code>source:techcrunch</code>
 						{:else}
@@ -2933,6 +3166,39 @@
 				</p>
 			</div>
 
+			<!-- Feed Scope (rule filters only) -->
+			{#if filterForm.filter_type !== 'topic'}
+				<div>
+					<label class="mb-1 block text-sm font-medium">Feed Scope</label>
+					<Select.Root
+						type="single"
+						value={filterForm.feed_id?.toString() ?? 'null'}
+						onValueChange={(v) => {
+							filterForm.feed_id = v === 'null' || !v ? null : parseInt(v, 10);
+						}}
+					>
+						<Select.Trigger class="w-full">
+							{filterForm.feed_id
+								? (allFeedsFlat.find((f) => f.id === filterForm.feed_id)?.name ??
+									'Select feed')
+								: 'All Feeds'}
+						</Select.Trigger>
+						<Select.Content>
+							<Select.Item value="null">All Feeds</Select.Item>
+							{#each allFeedsFlat as feed (feed.id)}
+								<Select.Item value={feed.id.toString()}>
+									{feed.name}
+									<span class="text-muted-foreground">({feed.category})</span>
+								</Select.Item>
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<p class="mt-1 text-xs text-muted-foreground">
+						Restrict this filter to a single feed, or let it apply everywhere
+					</p>
+				</div>
+			{/if}
+
 			<!-- Auto-Star Switch (not applicable to mute filters) -->
 			{#if filterForm.filter_type !== 'mute'}
 				<div class="flex items-center justify-between rounded-lg border p-4">
@@ -2983,6 +3249,45 @@
 		<div class="mt-6 flex justify-end gap-2">
 			<Button variant="outline" onclick={() => (showFilterDialog = false)}>Cancel</Button>
 			<Button onclick={saveFilter}>{editingFilter ? 'Update Filter' : 'Create Filter'}</Button>
+		</div>
+	</Dialog.Content>
+</Dialog.Root>
+
+<!-- Saved Search Dialog -->
+<Dialog.Root open={showSearchDialog} onOpenChange={(o) => (showSearchDialog = o)}>
+	<Dialog.Content class="mx-4 max-w-lg p-6">
+		<h3 class="mb-4 text-lg font-semibold">{editingSearch ? 'Edit Search' : 'New Saved Search'}</h3>
+		<div class="space-y-4">
+			<div>
+				<label class="mb-1 block text-sm font-medium">Name</label>
+				<Input
+					type="text"
+					bind:value={searchForm.name}
+					placeholder="e.g., AI regulation, Pg tips"
+				/>
+			</div>
+			<div>
+				<label class="mb-1 block text-sm font-medium">Query</label>
+				<Input
+					type="text"
+					bind:value={searchForm.query_text}
+					placeholder='e.g., ai AND (regulation OR "eu act") NOT sci-fi'
+				/>
+				<p class="mt-1 text-xs text-muted-foreground">
+					Same grammar as rule filters: <code>AND</code>, <code>OR</code>, <code>NOT</code>,
+					parentheses, <code>"exact phrases"</code>, fields like <code>title:</code> /
+					<code>source:</code>, regex via <code>re:(...)</code>
+				</p>
+				{#if searchFormError}
+					<p class="mt-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+						{searchFormError}
+					</p>
+				{/if}
+			</div>
+		</div>
+		<div class="mt-6 flex justify-end gap-2">
+			<Button variant="outline" onclick={() => (showSearchDialog = false)}>Cancel</Button>
+			<Button onclick={saveSearch}>{editingSearch ? 'Update Search' : 'Save Search'}</Button>
 		</div>
 	</Dialog.Content>
 </Dialog.Root>

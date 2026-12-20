@@ -525,6 +525,15 @@ async def init_db():
             "ALTER TABLE user_article_state ADD COLUMN IF NOT EXISTS article_id INTEGER REFERENCES articles(id) ON DELETE CASCADE",
             "ALTER TABLE user_article_state ADD COLUMN IF NOT EXISTS is_saved BOOLEAN NOT NULL DEFAULT false",
             "ALTER TABLE user_article_state ADD COLUMN IF NOT EXISTS saved_at TIMESTAMPTZ",
+            # Set only on a genuine article open (card click); bulk mark-read never touches it.
+            # Feeds the For-you ranking's click signal.
+            "ALTER TABLE user_article_state ADD COLUMN IF NOT EXISTS opened_at TIMESTAMPTZ",
+            # Keep-only (inverse mute) mode on mute-type filters.
+            "ALTER TABLE article_filters ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'mute'",
+            # Per-filter feed scoping: NULL = all feeds, otherwise the single feed it applies to.
+            "ALTER TABLE article_filters ADD COLUMN IF NOT EXISTS feed_id INTEGER REFERENCES feeds(id) ON DELETE CASCADE",
+            # Opt-in write operations (star, mark-read) on the dedicated external API.
+            "ALTER TABLE user_external_api_settings ADD COLUMN IF NOT EXISTS write_enabled boolean NOT NULL DEFAULT false",
         ]
         for statement in migration_statements:
             try:
@@ -555,6 +564,22 @@ async def init_db():
             """
             CREATE INDEX IF NOT EXISTS idx_user_notifications_user_id
             ON user_notifications (user_id, sent_at DESC)
+            """
+        )
+
+        # Named rule queries ("saved searches") — same grammar as filters,
+        # run on demand over history instead of at ingest time.
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS saved_searches (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name VARCHAR(100) NOT NULL,
+                query_text TEXT NOT NULL,
+                query_dsl TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (user_id, name)
+            )
             """
         )
 

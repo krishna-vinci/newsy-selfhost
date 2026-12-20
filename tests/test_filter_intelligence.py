@@ -5,7 +5,9 @@ from backend.filter_rules import (
     CompiledRule,
     RuleSyntaxError,
     compile_rule,
+    evaluate_keep_cull,
     parse_rule_lenient,
+    split_search_query,
 )
 from backend.story_dedup import canonicalize_url
 from backend.trending import score_terms, tokenize
@@ -152,3 +154,67 @@ class TrendingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class KeepOnlyRuleTests(unittest.TestCase):
+    def test_pure_negation_rejected_by_default(self):
+        with self.assertRaises(RuleSyntaxError):
+            compile_rule("-cricket")
+
+    def test_pure_negation_renders_match_all_form(self):
+        rule = compile_rule("-cricket", allow_pure_negation=True)
+        self.assertEqual(rule.dsl, "* -title:cricket -description:cricket")
+
+    def test_pure_negation_multiple_terms(self):
+        rule = compile_rule("-ai OR -rust", allow_pure_negation=True)
+        self.assertEqual(
+            rule.dsl,
+            "* -title:ai -description:ai -title:rust -description:rust",
+        )
+
+    def test_pure_negation_phrase(self):
+        rule = compile_rule('-"machine learning"', allow_pure_negation=True)
+        self.assertEqual(
+            rule.dsl,
+            '* -title:"machine learning" -description:"machine learning"',
+        )
+
+    def test_mixed_rule_ignores_allow_flag(self):
+        rule = compile_rule("rust -cricket", allow_pure_negation=True)
+        self.assertTrue(rule.dsl.startswith("(title:rust OR description:rust)"))
+
+    def test_regex_plus_negation_keeps_regex_fn(self):
+        rule = compile_rule("re:(foo|bar) -spam", allow_pure_negation=True)
+        self.assertEqual(rule.dsl, "* -title:spam -description:spam")
+        self.assertIsNotNone(rule.regex_fn)
+        self.assertTrue(rule.regex_fn("has foo", ""))
+        self.assertFalse(rule.regex_fn("nothing", ""))
+
+
+class KeepCullDecisionTests(unittest.TestCase):
+    def test_no_keep_filters_passes_through(self):
+        self.assertEqual(evaluate_keep_cull(0, keep_matched=False), "pass")
+        self.assertEqual(evaluate_keep_cull(0, keep_matched=True), "pass")
+
+    def test_keep_filters_without_match_culls(self):
+        self.assertEqual(evaluate_keep_cull(2, keep_matched=False), "cull")
+
+    def test_keep_filters_with_match_keeps(self):
+        self.assertEqual(evaluate_keep_cull(2, keep_matched=True), "keep")
+
+
+class FuzzyTokenSplitTests(unittest.TestCase):
+    def test_loose_tokens_extracted(self):
+        loose, residual = split_search_query("golang paraddb")
+        self.assertEqual(loose, ["golang", "paraddb"])
+        self.assertEqual(residual, "")
+
+    def test_structured_parts_stay_in_residual(self):
+        loose, residual = split_search_query('title:rust gorlam "machine learning"')
+        self.assertEqual(loose, ["gorlam"])
+        self.assertIn("title:rust", residual)
+        self.assertIn('"machine learning"', residual)
+
+    def test_short_words_operators_and_negations_not_loose(self):
+        loose, residual = split_search_query("go AND -editorial OR re:(foo|bar)")
+        self.assertEqual(loose, [])
+        self.assertNotEqual(residual, "")

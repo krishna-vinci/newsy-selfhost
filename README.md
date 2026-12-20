@@ -19,6 +19,17 @@ Newsy now includes a dedicated external API for other applications, plus live SS
 
 See [docs/external-api.md](docs/external-api.md) for usage, response shapes, and integration examples.
 
+## New: MCP Server
+
+Newsy ships an MCP (Model Context Protocol) server — a lightweight Go binary — so AI clients (ZCode, Claude Desktop, …) can read and manage your feeds conversationally.
+
+- **stdio** for local clients, or **streamable-http** for remote ones (~15 MB container / ~20 MB RAM)
+- **41 tools in 3 layers**: essential reads → personal intelligence (trending, "For you" with reasons, AI summaries, star/mark-read) → management (discovery, feed/category/filter/report management, bounded bulk add/categorise/pause with dry-run previews)
+- Layered opt-in: expose only what you want with `NEWSY_MCP_LAYERS=1` for strictly read-only use
+- Same trust model as the external API: personal `nsy_` tokens, per-account scoping, opt-in write toggle
+
+See [docs/mcp.md](docs/mcp.md) for setup, client configuration snippets, and the full tool catalog.
+
 ## New: Feed Discovery
 
 Newsy can now discover feeds directly from the app using a bundled discovery service included in this repo.
