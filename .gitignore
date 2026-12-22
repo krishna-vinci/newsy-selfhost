@@ -6,3 +6,9 @@ venv/
 docker-compose.yml.bak/
 node_modules/
 frontend/node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+frontend/build/
+frontend/.svelte-kit/

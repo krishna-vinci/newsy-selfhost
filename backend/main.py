@@ -94,6 +94,15 @@ from backend import cache  # Import cache module
 from backend import internal_api  # Import internal API for Go scheduler
 from backend import notifications
 from backend import external_api
+from backend import (
+    ai_api,
+    backup_schedule,
+    feed_health,
+    library,
+    newsletters,
+    reader_api,
+    report_scheduler,
+)
 from backend.feed_ingestion import (
     INITIAL_IMPORT_ENTRY_LIMIT,
     POLL_ENTRY_SCAN_LIMIT,
@@ -192,6 +201,11 @@ app.include_router(auth_router)
 
 # Include reports router
 app.include_router(reports.router)
+
+# Include feature routers. backup_schedule goes before backup_restore, whose
+# /api/backups/{filename} routes would otherwise shadow it.
+for feature in (ai_api, library, feed_health, reader_api, newsletters, backup_schedule):
+    app.include_router(feature.router)
 
 # Include backup/restore/export router
 app.include_router(backup_restore.router)
@@ -1256,9 +1270,6 @@ async def startup_event():
     await database.init_db_pool()
     await init_db()
 
-    # Initialize reports database
-    await reports.init_reports_db()
-
     # Build initial search index
     asyncio.create_task(build_search_index())
 
@@ -1285,13 +1296,24 @@ async def startup_event():
     scheduler.add_job(
         refresh_trending_job, "interval", minutes=60
     )  # Trending topics hourly
+    for job_id, job in (
+        ("reports", report_scheduler.run_due),
+        ("backups", backup_schedule.run_due),
+        ("newsletters", newsletters.run_due),
+    ):
+        scheduler.add_job(
+            job,
+            "interval",
+            minutes=1,
+            id=f"{job_id}_tick",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=60,
+        )
     scheduler.start()
 
     # First trending pass in the background so the strip has data after startup
     asyncio.create_task(refresh_trending_job())
-
-    # Load and schedule reports
-    await reports.load_and_schedule_reports(scheduler)
 
 
 @app.on_event("shutdown")

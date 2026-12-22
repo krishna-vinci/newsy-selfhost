@@ -10,6 +10,7 @@ import pytz
 import asyncpg
 
 from backend.config import Config
+from backend.migrations import run_migrations
 
 # Indian Standard Time
 IST = pytz.timezone("Asia/Kolkata")
@@ -70,7 +71,7 @@ async def init_db():
     """
     Initialize all database tables with complete schemas.
     For Docker deployments, all columns are included in CREATE TABLE statements.
-    No separate ALTER TABLE migrations needed.
+    Later schema changes live in backend/migrations/.
     """
     conn = await get_db_connection()
 
@@ -539,7 +540,7 @@ async def init_db():
             try:
                 await conn.execute(statement)
             except Exception as e:
-                logger.debug(
+                logger.warning(
                     f"Ownership migration statement failed or already applied: {statement} | {e}"
                 )
 
@@ -627,7 +628,6 @@ async def init_db():
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_user_name_lower ON categories (user_id, LOWER(name)) WHERE user_id IS NOT NULL",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_feeds_user_url ON feeds (user_id, url) WHERE user_id IS NOT NULL",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_user_link ON articles (user_id, link) WHERE user_id IS NOT NULL",
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_report_schedules_user_category_type ON report_schedules (user_id, category_id, schedule_type) WHERE user_id IS NOT NULL AND category_id IS NOT NULL",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_article_state_user_article_id ON user_article_state (user_id, article_id) WHERE article_id IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_categories_user_id ON categories (user_id)",
             "CREATE INDEX IF NOT EXISTS idx_feeds_user_id ON feeds (user_id)",
@@ -643,7 +643,7 @@ async def init_db():
             try:
                 await conn.execute(statement)
             except Exception as e:
-                logger.debug(
+                logger.warning(
                     f"Ownership index creation failed or already applied: {statement} | {e}"
                 )
 
@@ -779,6 +779,10 @@ async def init_db():
 
         # Backfill legacy global content to a single owner user if needed.
         await migrate_legacy_user_owned_data(conn)
+
+        # Everything above is the frozen baseline. New schema changes go in
+        # backend/migrations/, which stops startup when a step fails.
+        await run_migrations(conn)
 
         logger.info("Database initialization completed successfully")
 
