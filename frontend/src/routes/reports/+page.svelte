@@ -1,33 +1,21 @@
 <script lang="ts">
 	import type { PageData } from './$types.js';
 	import { goto, invalidateAll } from '$app/navigation';
-	import { Calendar, FileText, Download, Trash2, Plus, Clock } from '@lucide/svelte';
+	import { FileText, Download, Trash2, Plus, Clock } from '@lucide/svelte';
 	import { toast } from 'svelte-sonner';
 	import Button from '$lib/components/ui/button/index.svelte';
 	import Badge from '$lib/components/ui/badge/index.svelte';
 	import Card from '$lib/components/ui/card/index.svelte';
 	import * as Table from '$lib/components/ui/table/index.ts';
-	import * as Dialog from '$lib/components/ui/dialog/index.ts';
-	import Input from '$lib/components/ui/input/index.svelte';
-	import * as Select from '$lib/components/ui/select/index.js';
-	import * as Label from '$lib/components/ui/label/index.ts';
 	import * as Switch from '$lib/components/ui/switch/index.ts';
 	import Separator from '$lib/components/ui/separator/index.svelte';
 	import * as Sidebar from '$lib/components/ui/sidebar/index.js';
 	import FeedSidebar from '$lib/components/FeedSidebar.svelte';
 
-	let { data }: { data: PageData } = $props();
+	import ScheduleDialog from './ScheduleDialog.svelte';
+	import { api, WEEKDAYS, type Named, type Run, type Schedule } from './types.js';
 
-	type Schedule = {
-		id: number;
-		category: string;
-		schedule_type: 'daily' | 'weekly';
-		schedule_hour: number;
-		schedule_minute: number;
-		enabled: boolean;
-		created_at: string;
-		updated_at: string;
-	};
+	let { data }: { data: PageData } = $props();
 
 	type ReportFile = {
 		filename: string;
@@ -38,38 +26,51 @@
 		path: string;
 	};
 
-	type Category = {
-		id: number;
-		name: string;
-		priority: number;
-		is_default: boolean;
-		web_push_enabled: boolean;
-		telegram_enabled: boolean;
-	};
-
 	// State
 	let schedules = $state<Schedule[]>(data.schedules || []);
 	let files = $state<ReportFile[]>(data.files || []);
-	let categories = $state<Category[]>(data.categories || []);
-	let createDialogOpen = $state(false);
-	let selectedCategory = $state<string>('');
-	let selectedScheduleType = $state<string>('daily');
-	let selectedScheduleHour = $state<number>(0);
-	let selectedScheduleMinute = $state<number>(0);
-	let isCreating = $state(false);
+	let runs = $state<Run[]>(data.runs || []);
+	let dialogOpen = $state(false);
+	let editing = $state<Schedule | null>(null);
 
-	// Derived values for select triggers
-	const categoryTriggerContent = $derived(
-		categories.find((c) => c.name === selectedCategory)?.name ?? 'Select a category'
-	);
+	function openDialog(schedule: Schedule | null) {
+		editing = schedule;
+		dialogOpen = true;
+	}
 
-	const scheduleTypeTriggerContent = $derived(
-		selectedScheduleType === 'daily'
-			? `Daily (Every day at ${String(selectedScheduleHour).padStart(2, '0')}:${String(selectedScheduleMinute).padStart(2, '0')})`
-			: selectedScheduleType === 'weekly'
-				? `Weekly (Every Monday at ${String(selectedScheduleHour).padStart(2, '0')}:${String(selectedScheduleMinute).padStart(2, '0')})`
-				: 'Select schedule type'
-	);
+	function scheduleTitle(schedule: Schedule): string {
+		const names = [
+			...data.categories.filter((c: Named) => schedule.category_ids.includes(c.id)),
+			...data.searches.filter((s: Named) => schedule.saved_search_ids.includes(s.id))
+		].map((item: Named) => item.name);
+		return schedule.name || names.join(', ') || schedule.category;
+	}
+
+	function formatDate(value: string | null): string {
+		if (!value) return '—';
+		return new Date(value).toLocaleString(undefined, {
+			timeZone: data.timezone,
+			dateStyle: 'medium',
+			timeStyle: 'short'
+		});
+	}
+
+	async function runNow(schedule: Schedule) {
+		try {
+			await api(`/api/reports/schedules/${schedule.id}/run`, 'POST');
+			toast.success('Report started');
+			await invalidateAll();
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : 'Failed to start report');
+		}
+	}
+
+	// Poll while something is generating.
+	$effect(() => {
+		if (!runs.some((run) => run.status === 'running')) return;
+		const timer = setTimeout(invalidateAll, 3000);
+		return () => clearTimeout(timer);
+	});
 
 	// Functions
 	async function toggleSchedule(schedule: Schedule) {
@@ -80,13 +81,7 @@
 			const response = await fetch(`/api/reports/schedules/${schedule.id}`, {
 				method: 'PUT',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					category: schedule.category,
-					schedule_type: schedule.schedule_type,
-					schedule_hour: schedule.schedule_hour,
-					schedule_minute: schedule.schedule_minute,
-					enabled: schedule.enabled
-				})
+				body: JSON.stringify({ enabled: schedule.enabled })
 			});
 
 			if (!response.ok) {
@@ -94,6 +89,7 @@
 			}
 
 			toast.success(schedule.enabled ? 'Schedule enabled' : 'Schedule disabled');
+			await invalidateAll();
 		} catch (error) {
 			schedule.enabled = previousEnabled;
 			console.error('Error toggling schedule:', error);
@@ -120,58 +116,6 @@
 		} catch (error) {
 			console.error('Error deleting schedule:', error);
 			toast.error('Failed to delete schedule');
-		}
-	}
-
-	async function createSchedule() {
-		if (!selectedCategory) {
-			toast.error('Please select a category');
-			return;
-		}
-
-		if (!selectedScheduleType) {
-			toast.error('Please select a schedule type');
-			return;
-		}
-
-		isCreating = true;
-
-		try {
-			const payload = {
-				category: selectedCategory,
-				schedule_type: selectedScheduleType,
-				schedule_hour: selectedScheduleHour,
-				schedule_minute: selectedScheduleMinute,
-				enabled: true
-			};
-
-			console.log('Creating schedule with payload:', payload);
-
-			const response = await fetch('/api/reports/schedules', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
-			});
-
-			if (!response.ok) {
-				const error = await response.json();
-				console.error('Backend error:', error);
-				throw new Error(error.detail || JSON.stringify(error));
-			}
-
-			await invalidateAll();
-			createDialogOpen = false;
-			selectedCategory = '';
-			selectedScheduleType = 'daily';
-			selectedScheduleHour = 0;
-			selectedScheduleMinute = 0;
-			toast.success('Schedule created successfully');
-		} catch (error) {
-			console.error('Error creating schedule:', error);
-			const errorMessage = error instanceof Error ? error.message : 'Failed to create schedule';
-			toast.error(errorMessage);
-		} finally {
-			isCreating = false;
 		}
 	}
 
@@ -214,28 +158,11 @@
 		return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
 	}
 
-	function parseReportFilename(filename: string): {
-		category: string;
-		type: string;
-		timestamp: string;
-	} {
-		// Format: report_{category}_{type}_{timestamp}.md
-		const match = filename.match(/report_(.+?)_(starred|daily|weekly)_(.+)\.md/);
-		if (match) {
-			return {
-				category: match[1].replace(/_/g, ' '),
-				type: match[2],
-				timestamp: match[3].replace(/_/g, ' ').replace(/-/g, '/')
-			};
-		}
-		return { category: 'Unknown', type: 'Unknown', timestamp: 'Unknown' };
-	}
-
 	// Reactive data updates
 	$effect(() => {
 		schedules = data.schedules || [];
 		files = data.files || [];
-		categories = data.categories || [];
+		runs = data.runs || [];
 	});
 </script>
 
@@ -273,7 +200,7 @@
 										Manage automated daily and weekly reports
 									</p>
 								</div>
-								<Button onclick={() => (createDialogOpen = true)} class="w-full sm:w-auto">
+								<Button onclick={() => openDialog(null)} class="w-full sm:w-auto">
 									<Plus class="mr-2 size-4" />
 									New Schedule
 								</Button>
@@ -287,69 +214,80 @@
 									<p class="text-sm text-muted-foreground">
 										Create a schedule to automatically generate reports
 									</p>
-									<Button variant="outline" class="mt-4" onclick={() => (createDialogOpen = true)}>
+									<Button variant="outline" class="mt-4" onclick={() => openDialog(null)}>
 										<Plus class="mr-2 size-4" />
 										Create Your First Schedule
 									</Button>
 								</div>
 							{:else}
-								<div class="-mx-4 overflow-x-auto sm:mx-0">
-									<Table.Root>
-										<Table.Header>
-											<Table.Row>
-												<Table.Head>Category</Table.Head>
-												<Table.Head>Schedule Type</Table.Head>
-												<Table.Head>Time</Table.Head>
-												<Table.Head>Status</Table.Head>
-												<Table.Head>Created</Table.Head>
-												<Table.Head class="text-right">Actions</Table.Head>
-											</Table.Row>
-										</Table.Header>
-										<Table.Body>
-											{#each schedules as schedule (schedule.id)}
-												<Table.Row>
-													<Table.Cell class="font-medium">{schedule.category}</Table.Cell>
-													<Table.Cell>
-														<Badge
-															variant={schedule.schedule_type === 'daily' ? 'default' : 'secondary'}
-														>
-															<Calendar class="mr-1 size-3" />
-															{schedule.schedule_type === 'daily' ? 'Daily' : 'Weekly'}
-														</Badge>
-													</Table.Cell>
-													<Table.Cell class="font-mono text-sm">
-														{String(schedule.schedule_hour).padStart(2, '0')}:{String(
-															schedule.schedule_minute
-														).padStart(2, '0')}
-													</Table.Cell>
-													<Table.Cell>
-														<div class="flex items-center gap-2">
-															<Switch.Switch
-																checked={schedule.enabled}
-																onCheckedChange={() => toggleSchedule(schedule)}
-															/>
-															<span class="text-sm"
-																>{schedule.enabled ? 'Enabled' : 'Disabled'}</span
-															>
-														</div>
-													</Table.Cell>
-													<Table.Cell class="text-sm text-muted-foreground">
-														{new Date(schedule.created_at).toLocaleDateString()}
-													</Table.Cell>
-													<Table.Cell class="text-right">
-														<Button
-															variant="ghost"
-															size="icon"
-															onclick={() => deleteSchedule(schedule.id)}
-														>
-															<Trash2 class="size-4" />
-														</Button>
-													</Table.Cell>
-												</Table.Row>
-											{/each}
-										</Table.Body>
-									</Table.Root>
-								</div>
+								<ul class="divide-y">
+									{#each schedules as schedule (schedule.id)}
+										<li class="flex flex-col gap-3 py-3 sm:flex-row sm:items-center">
+											<div class="min-w-0 flex-1">
+												<p class="truncate font-medium">{scheduleTitle(schedule)}</p>
+												<p class="text-sm text-muted-foreground">
+													{schedule.schedule_type === 'daily'
+														? 'Daily'
+														: `Every ${WEEKDAYS[schedule.weekday]}`} at
+													{String(schedule.schedule_hour).padStart(2, '0')}:{String(
+														schedule.schedule_minute
+													).padStart(2, '0')} ({data.timezone})
+												</p>
+												<p class="text-sm text-muted-foreground">
+													Next run: {schedule.enabled ? formatDate(schedule.next_run_at) : 'paused'}
+												</p>
+											</div>
+											<div class="flex flex-wrap items-center gap-2">
+												<Switch.Switch
+													checked={schedule.enabled}
+													onCheckedChange={() => toggleSchedule(schedule)}
+												/>
+												<Button variant="outline" size="sm" onclick={() => runNow(schedule)}>
+													Run now
+												</Button>
+												<Button variant="outline" size="sm" onclick={() => openDialog(schedule)}>
+													Edit
+												</Button>
+												<Button
+													variant="ghost"
+													size="icon"
+													aria-label="Delete schedule"
+													onclick={() => deleteSchedule(schedule.id)}
+												>
+													<Trash2 class="size-4" />
+												</Button>
+											</div>
+										</li>
+									{/each}
+								</ul>
+							{/if}
+						</Card>
+
+						<Card class="p-4 sm:p-6">
+							<h2 class="mb-4 text-xl font-semibold">Run history</h2>
+							{#if runs.length === 0}
+								<p class="text-sm text-muted-foreground">No runs yet</p>
+							{:else}
+								<ul class="max-h-96 divide-y overflow-y-auto">
+									{#each runs as run (run.id)}
+										{@const schedule = schedules.find((s) => s.id === run.schedule_id)}
+										<li class="flex flex-wrap items-center gap-2 py-2 text-sm">
+											<Badge variant={run.status === 'failed' ? 'destructive' : 'outline'}>
+												{run.status}
+											</Badge>
+											<span class="min-w-0 flex-1 truncate">
+												{schedule ? scheduleTitle(schedule) : 'Report'}
+											</span>
+											<span class="text-muted-foreground">
+												{formatDate(run.started_at)} · {run.trigger}
+												{#if run.article_count !== null}· {run.article_count} articles{/if}
+											</span>
+											{#if run.error}
+												<span class="w-full text-destructive">{run.error}</span>
+											{/if}
+										</li>
+									{/each}
+								</ul>
 							{/if}
 						</Card>
 
@@ -383,14 +321,13 @@
 										</Table.Header>
 										<Table.Body>
 											{#each files as file (file.filename)}
-												{@const parsed = parseReportFilename(file.filename)}
-												<Table.Row>
-													<Table.Cell class="font-medium">{parsed.category}</Table.Cell>
+																								<Table.Row>
+													<Table.Cell class="font-medium">{file.category.replace(/_/g, ' ')}</Table.Cell>
 													<Table.Cell>
-														<Badge variant="outline">{parsed.type}</Badge>
+														<Badge variant="outline">{file.report_type}</Badge>
 													</Table.Cell>
 													<Table.Cell class="text-sm text-muted-foreground">
-														{parsed.timestamp}
+														{file.generated_at.replace('_', ' ')}
 													</Table.Cell>
 													<Table.Cell class="text-sm text-muted-foreground">
 														{formatFileSize(file.file_size)}
@@ -419,76 +356,11 @@
 	</div>
 </Sidebar.Provider>
 
-<!-- Create Schedule Dialog -->
-<Dialog.Root bind:open={createDialogOpen}>
-	<Dialog.Content class="max-h-[90vh] max-w-[95vw] overflow-y-auto sm:max-w-md">
-		<Dialog.Header>
-			<Dialog.Title>Create Report Schedule</Dialog.Title>
-			<Dialog.Description
-				>Set up an automated schedule to generate reports for a category</Dialog.Description
-			>
-		</Dialog.Header>
-		<div class="grid gap-4">
-			<div class="grid gap-2">
-				<Label.Label for="category">Category</Label.Label>
-				<Select.Root type="single" bind:value={selectedCategory}>
-					<Select.Trigger id="category" class="w-full">
-						{categoryTriggerContent}
-					</Select.Trigger>
-					<Select.Content>
-						{#each categories as category (category.id)}
-							<Select.Item value={category.name} label={category.name}>
-								{category.name}
-							</Select.Item>
-						{/each}
-					</Select.Content>
-				</Select.Root>
-			</div>
-
-			<div class="grid gap-2">
-				<Label.Label for="schedule-type">Schedule Type</Label.Label>
-				<Select.Root type="single" bind:value={selectedScheduleType}>
-					<Select.Trigger id="schedule-type" class="w-full">
-						{scheduleTypeTriggerContent}
-					</Select.Trigger>
-					<Select.Content>
-						<Select.Item value="daily" label="Daily">Daily (Every day)</Select.Item>
-						<Select.Item value="weekly" label="Weekly">Weekly (Every Monday)</Select.Item>
-					</Select.Content>
-				</Select.Root>
-			</div>
-
-			<div class="grid grid-cols-2 gap-4">
-				<div class="grid gap-2">
-					<Label.Label for="schedule-hour">Hour (0-23)</Label.Label>
-					<input
-						id="schedule-hour"
-						type="number"
-						min="0"
-						max="23"
-						bind:value={selectedScheduleHour}
-						class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-					/>
-				</div>
-				<div class="grid gap-2">
-					<Label.Label for="schedule-minute">Minute (0-59)</Label.Label>
-					<input
-						id="schedule-minute"
-						type="number"
-						min="0"
-						max="59"
-						bind:value={selectedScheduleMinute}
-						class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-					/>
-				</div>
-			</div>
-		</div>
-
-		<Dialog.Footer>
-			<Button variant="outline" onclick={() => (createDialogOpen = false)}>Cancel</Button>
-			<Button onclick={createSchedule} disabled={isCreating}>
-				{isCreating ? 'Creating...' : 'Create Schedule'}
-			</Button>
-		</Dialog.Footer>
-	</Dialog.Content>
-</Dialog.Root>
+<ScheduleDialog
+	bind:open={dialogOpen}
+	schedule={editing}
+	categories={data.categories}
+	searches={data.searches}
+	timezone={data.timezone}
+	onsaved={invalidateAll}
+/>
