@@ -8,7 +8,12 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi import HTTPException
 
+import backend
 from backend import notifications, report_scheduler, reports
+
+# test_external_api_v2 stubs backend.reports if nothing has imported it yet;
+# don't let collection order decide that.
+del sys.modules["backend.reports"], backend.reports
 
 UTC = timezone.utc
 
@@ -208,11 +213,13 @@ async def test_grouping_ai_order_briefing_and_underscore_names(env, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_saved_search_and_isolation(env):
+async def test_saved_search_and_isolation(env, monkeypatch):
+    main = SimpleNamespace(_saved_search_badge_terms=lambda query: [query])
+    monkeypatch.setitem(sys.modules, "backend.main", main)
     now = datetime.now(UTC)
     await add_article(env, "rocket launch", now - timedelta(hours=1))
     search = await env.db.fetchval(
-        "INSERT INTO saved_searches (user_id, name, query_text) VALUES ($1,'space','rocket') RETURNING id",
+        "INSERT INTO saved_searches (user_id, name, query_text, query_dsl) VALUES ($1,'space','rocket','rocket') RETURNING id",
         env.user_id,
     )
     body = reports.ScheduleIn(saved_search_ids=[search])
