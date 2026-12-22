@@ -20,7 +20,9 @@
 		ChevronUp,
 		ChevronDown,
 		HelpCircle,
-		Bell
+		Bell,
+		Layers,
+		TrendingUp
 	} from '@lucide/svelte';
 	import { toast } from 'svelte-sonner';
 	import { copyToClipboard } from '$lib/utils/clipboard.ts';
@@ -74,7 +76,9 @@
 		source: string;
 		starred: boolean;
 		category: string;
+		story_group_id?: string | null;
 		is_read?: boolean;
+		reasons?: string[];
 	};
 	type Category = {
 		category: string;
@@ -101,6 +105,9 @@
 	let hideReadArticles = $state<boolean>(false);
 	let readStatuses = $state<Record<string, boolean>>({});
 	let viewType = $state<'standard' | 'ai'>('standard');
+	let sortMode = $state<'latest' | 'for_you'>('latest');
+	let fuzzyUsed = $state<boolean>(false);
+	let fuzzyOnly = $state<boolean>(false);
 
 	// Pagination state
 	let allArticles = $state<FeedItem[]>([]);
@@ -256,6 +263,40 @@
 			: baseFilteredArticles
 	);
 
+	// Collapse syndicated copies into one story card. The first occurrence in
+	// list order is the primary; later members attach to it as "+N more".
+	type StoryItem = FeedItem & { storyMembers?: FeedItem[] };
+	let expandedStories = $state(new Set<string>());
+	const groupedArticles = $derived.by((): StoryItem[] => {
+		const items: StoryItem[] = [];
+		const groupIndex = new Map<string, number>();
+		for (const article of filteredArticles) {
+			const groupId = article.story_group_id;
+			if (groupId) {
+				const existingAt = groupIndex.get(groupId);
+				if (existingAt !== undefined) {
+					const primary = items[existingAt];
+					primary.storyMembers = primary.storyMembers || [];
+					primary.storyMembers.push(article);
+					continue;
+				}
+				groupIndex.set(groupId, items.length);
+			}
+			items.push({ ...article });
+		}
+		return items;
+	});
+
+	function toggleStoryGroup(groupId: string) {
+		const next = new Set(expandedStories);
+		if (next.has(groupId)) {
+			next.delete(groupId);
+		} else {
+			next.add(groupId);
+		}
+		expandedStories = next;
+	}
+
 	// Total search result count (only relevant when searching)
 	const searchResultCount = $derived(
 		isSearchMode ? searchResults.flatMap((cat) => cat.feed_items).length : 0
@@ -284,8 +325,8 @@
 		selectedArticle = article;
 		modalOpen = true;
 		loadArticleContent(article.link);
-		// Mark as read when viewing
-		markAsRead([article.link]);
+		// Mark as read when viewing — a genuine open, recorded for For-you ranking
+		markAsRead([article.link], true);
 	}
 
 	function handleCategorySelect(category: string) {
@@ -335,6 +376,35 @@
 		await loadInitialArticles();
 	}
 
+	function applyTrendingTerm(term: string) {
+		searchQuery = term;
+		performSearch(term);
+	}
+
+	// ---- Trending strip ----
+	type TrendingItem = {
+		category: string;
+		term: string;
+		article_count: number;
+		source_count: number;
+	};
+	let trendingItems = $state<TrendingItem[]>([]);
+
+	async function loadTrending() {
+		try {
+			const categoryParam =
+				selectedCategory !== 'all'
+					? `?category=${encodeURIComponent(selectedCategory)}`
+					: '';
+			const response = await fetch(`/api/trending${categoryParam}`);
+			if (!response.ok) return;
+			const payload = await response.json();
+			trendingItems = payload.items || [];
+		} catch {
+			// strip is optional — silently skip on failure
+		}
+	}
+
 	async function toggleStarredView() {
 		isStarredViewActive = !isStarredViewActive;
 		await loadInitialArticles();
@@ -349,6 +419,18 @@
 		await loadInitialArticles();
 	}
 
+	async function toggleSortMode(mode: 'latest' | 'for_you') {
+		if (sortMode === mode) return;
+		sortMode = mode;
+		await loadInitialArticles();
+	}
+
+	function handleSavedSearchSelect(queryText: string) {
+		// Saved searches are launchers: fill the search box and run it.
+		searchQuery = queryText;
+		performSearch(queryText);
+	}
+
 	async function loadInitialArticles() {
 		// Reset pagination state
 		currentOffset = 0;
@@ -361,10 +443,14 @@
 		const searchParam = searchQuery.trim() ? `&q=${encodeURIComponent(searchQuery)}` : '';
 		const starredParam = isStarredViewActive ? '&starred_only=true' : '';
 		const viewParam = `&view=${viewType}`;
+		const sortParam =
+			sortMode === 'for_you' && !searchQuery.trim() && !isStarredViewActive
+				? '&sort=for_you'
+				: '';
 
 		try {
 			const response = await fetch(
-				`/api/feeds?limit=${INITIAL_LOAD}&offset=0${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}`
+				`/api/feeds?limit=${INITIAL_LOAD}&offset=0${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}${sortParam}`
 			);
 			if (!response.ok) throw new Error('Failed to fetch feeds');
 
@@ -376,6 +462,8 @@
 				totalArticles = data.total;
 				hasMore = data.has_more;
 				currentOffset = INITIAL_LOAD;
+				fuzzyUsed = data.fuzzy_used === true;
+				fuzzyOnly = data.fuzzy_only === true;
 				console.log('[LazyLoad] Initial load:', {
 					loaded: data.articles.length,
 					total: data.total,
@@ -414,10 +502,14 @@
 		const searchParam = searchQuery.trim() ? `&q=${encodeURIComponent(searchQuery)}` : '';
 		const starredParam = isStarredViewActive ? '&starred_only=true' : '';
 		const viewParam = `&view=${viewType}`;
+		const sortParam =
+			sortMode === 'for_you' && !searchQuery.trim() && !isStarredViewActive
+				? '&sort=for_you'
+				: '';
 
 		try {
 			const response = await fetch(
-				`/api/feeds?limit=${LOAD_MORE_SIZE}&offset=${currentOffset}${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}`
+				`/api/feeds?limit=${LOAD_MORE_SIZE}&offset=${currentOffset}${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}${sortParam}`
 			);
 			if (!response.ok) throw new Error('Failed to fetch more articles');
 
@@ -539,7 +631,7 @@
 		}
 	}
 
-	async function markAsRead(links: string[]) {
+	async function markAsRead(links: string[], opened = false) {
 		if (links.length === 0) return;
 
 		try {
@@ -553,7 +645,7 @@
 			const response = await fetch('/api/articles/mark-as-read', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ links })
+				body: JSON.stringify({ links, opened })
 			});
 
 			if (!response.ok) {
@@ -1002,6 +1094,9 @@
 		lastCheckTimestamp = new Date().toISOString();
 		console.log('[Updates] Polling started. Initial timestamp:', lastCheckTimestamp);
 
+		// Trending strip
+		loadTrending();
+
 		// Poll every 30 seconds
 		updateCheckInterval = setInterval(() => {
 			console.log('[Updates] Polling interval triggered');
@@ -1031,6 +1126,7 @@
 			onCategorySelect={handleCategorySelect}
 			onFeedSelect={handleFeedSelect}
 			onconfigchanged={handleConfigChanged}
+			onSavedSearchSelect={handleSavedSearchSelect}
 		/>
 
 		<!-- Main Content -->
@@ -1116,6 +1212,32 @@
 									</Button>
 								{/if}
 
+								<!-- Sort: Latest | For you -->
+								<div
+									class="flex items-center gap-0.5 rounded-lg border p-0.5 {isStarredViewActive
+										? 'opacity-50'
+										: ''}"
+								>
+									<Button
+										variant={sortMode === 'latest' ? 'secondary' : 'ghost'}
+										size="sm"
+										class="h-7 px-2.5 text-xs"
+										onclick={() => toggleSortMode('latest')}
+									>
+										Latest
+									</Button>
+									<Button
+										variant={sortMode === 'for_you' ? 'secondary' : 'ghost'}
+										size="sm"
+										class="h-7 px-2.5 text-xs"
+										disabled={isStarredViewActive}
+										title="Personalized ranking from your reads, saves and trending topics"
+										onclick={() => toggleSortMode('for_you')}
+									>
+										For you
+									</Button>
+								</div>
+
 								<!-- Starred View Toggle -->
 								<Button
 									variant={isStarredViewActive ? 'default' : 'outline'}
@@ -1195,6 +1317,42 @@
 						<Separator />
 					</div>
 
+					<!-- Fuzzy match notice -->
+					{#if isSearchMode && fuzzyUsed}
+						<div
+							class="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm {fuzzyOnly
+								? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+								: 'border-border bg-muted/30 text-muted-foreground'}"
+						>
+							<Sparkles class="size-4 shrink-0" />
+							{#if fuzzyOnly}
+								<span>No exact matches — showing close matches for "{searchQuery}"</span>
+							{:else}
+								<span>Including close matches for "{searchQuery}"</span>
+							{/if}
+						</div>
+					{/if}
+
+					<!-- Trending strip -->
+					{#if trendingItems.length > 0 && !isSearchMode && !isStarredViewActive}
+						<div class="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2">
+							<span class="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+								<TrendingUp class="size-3.5" /> Trending
+							</span>
+							{#each trendingItems as item (item.term + item.category)}
+								<button
+									type="button"
+									class="group flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 text-xs transition-colors hover:border-primary/40 hover:bg-accent"
+									title={`${item.article_count} articles in the last 6h across ${item.source_count} sources`}
+									onclick={() => applyTrendingTerm(item.term)}
+								>
+									<span class="font-medium">{item.term}</span>
+									<span class="text-muted-foreground">{item.article_count}</span>
+								</button>
+							{/each}
+						</div>
+					{/if}
+
 					<!-- Content -->
 					{#if filteredArticles.length === 0}
 						<div class="flex flex-col items-center justify-center py-16 text-center">
@@ -1225,7 +1383,7 @@
 						<div
 							class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5"
 						>
-							{#each filteredArticles as article}
+							{#each groupedArticles as article}
 								<Card
 									class="group flex flex-col overflow-hidden p-4 transition-all hover:shadow-lg sm:p-6 {article.is_read
 										? 'opacity-60'
@@ -1289,6 +1447,17 @@
 													>
 												</div>
 												<h3 class="mt-2 line-clamp-2 text-lg leading-tight">{article.title}</h3>
+												{#if sortMode === 'for_you' && article.reasons?.length}
+													<div class="mt-1.5 flex flex-wrap gap-1.5">
+														{#each article.reasons.slice(0, 2) as reason (reason)}
+															<span
+																class="rounded-full border border-primary/25 bg-primary/5 px-2 py-0.5 text-[10px] font-medium text-primary"
+															>
+																{reason}
+															</span>
+														{/each}
+													</div>
+												{/if}
 												{#if article.description}
 													<p class="mt-1 line-clamp-3 text-sm text-muted-foreground">
 														{article.description}
@@ -1332,6 +1501,34 @@
 													<ExternalLink class="size-4" />
 												</Button>
 											</div>
+											{#if article.storyMembers?.length}
+												<div class="mt-1 border-t pt-3">
+													<button
+														type="button"
+														class="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+														onclick={() => toggleStoryGroup(article.story_group_id!)}
+													>
+														<Layers class="size-3.5" />
+														{expandedStories.has(article.story_group_id!)
+															? 'Hide other sources'
+															: `+${article.storyMembers.length} more source${article.storyMembers.length > 1 ? 's' : ''}`}
+													</button>
+													{#if expandedStories.has(article.story_group_id!)}
+														<div class="mt-2 space-y-1.5">
+															{#each article.storyMembers as member}
+																<a
+																	href={member.link}
+																	target="_blank"
+																	rel="noopener noreferrer"
+																	class="block truncate text-xs text-muted-foreground hover:text-foreground"
+																>
+																	<span class="font-medium">{member.source}</span> — {member.title}
+																</a>
+															{/each}
+														</div>
+													{/if}
+												</div>
+											{/if}
 										</div>
 									</div>
 								</Card>
@@ -1363,7 +1560,7 @@
 						<!-- Headline View -->
 						<div class="mx-auto">
 							<ul class="grid grid-cols-1 gap-4 md:grid-cols-2">
-								{#each filteredArticles as article}
+								{#each groupedArticles as article}
 									<li
 										class="group flex items-center gap-4 rounded-lg border p-4 transition-all hover:bg-muted {article.is_read
 											? 'opacity-60'
@@ -1445,7 +1642,7 @@
 						<div class="flex flex-col gap-6 lg:grid lg:grid-cols-2">
 							<!-- Article List -->
 							<div class="flex flex-col gap-2">
-								{#each filteredArticles as article, index}
+								{#each groupedArticles as article, index}
 									<Card
 										id={`article-column-${index}`}
 										class="group cursor-pointer transition-all {selectedColumnIndex === index

@@ -63,7 +63,6 @@ import io
 import subprocess
 import xml.etree.ElementTree as ET
 from typing import List
-from urllib.parse import urlparse, urlunparse
 from pydantic import BaseModel
 
 from backend.config import Config  # Import our centralized config
@@ -75,11 +74,22 @@ from backend.auth import (
     require_request_user,
     validate_internal_api_key,
 )
+from backend import discovery  # Shared feed-discovery flow (also used by the external API)
+from backend import feed_service  # Shared feed management core (also used by the external API)
+from backend import filter_service  # Shared filter CRUD core (also used by the external API)
 from backend import reports  # Import reports module
 from backend import backup_restore  # Import backup/restore/export module
 from backend import database  # Import database module
 from backend import ai_filter  # Import AI filtering module
 from backend import keyword_filter  # Import keyword/topic filtering module
+from backend import story_dedup  # Import same-story grouping module
+from backend import trending  # Import trending topics module
+from backend import ranking  # Import For-you personalized ranking module
+from backend.ai_summary import (  # Shared AI summarize flow (also used by the external API)
+    SummaryGenerationError,
+    summarize_article_for_user,
+)
+from backend.story_dedup import canonicalize_url
 from backend import cache  # Import cache module
 from backend import internal_api  # Import internal API for Go scheduler
 from backend import notifications
@@ -94,6 +104,13 @@ from backend.timezone_catalog import (
     build_timezone_options,
     normalize_timezone,
 )
+from backend.feed_service import (
+    get_or_create_user_category,
+    get_user_category_by_id,
+    get_user_feed_by_id,
+    upsert_user_article_state,
+)
+from backend.filter_service import FilterScopeError
 from backend.youtube_embed import convert_links_to_embeds
 
 load_dotenv()  # Load environment variables
@@ -198,284 +215,6 @@ def truncate_words(text, max_words=100):
     return text
 
 
-DISCOVERY_MODE_ALIASES = {
-    "smart": "smart",
-    "resolve": "smart",
-    "website": "website",
-    "feedsearch": "website",
-    "youtube": "youtube",
-    "reddit": "reddit",
-}
-
-
-def normalize_discovery_mode(mode: str) -> str | None:
-    if not mode:
-        return "smart"
-    return DISCOVERY_MODE_ALIASES.get(mode.strip().lower())
-
-
-def normalize_website_discovery_query(query: str) -> str:
-    trimmed = query.strip()
-    if not trimmed:
-        raise HTTPException(status_code=400, detail="Query is required")
-
-    candidate = trimmed
-    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", candidate):
-        candidate = f"https://{candidate}"
-
-    parsed = urlparse(candidate)
-    hostname = (parsed.hostname or "").strip()
-    if not hostname or "." not in hostname:
-        raise HTTPException(
-            status_code=400,
-            detail="Enter a full website URL or a valid domain for website discovery.",
-        )
-
-    if parsed.scheme not in {"http", "https"}:
-        raise HTTPException(
-            status_code=400,
-            detail="Only http and https website URLs are supported.",
-        )
-
-    normalized = parsed._replace(fragment="")
-    return urlunparse(normalized)
-
-
-def clean_discovery_string(value):
-    if isinstance(value, str):
-        normalized = value.strip()
-        return normalized or None
-    return value
-
-
-def normalize_discovery_attribution(payload):
-    if not isinstance(payload, dict):
-        return None
-
-    label = clean_discovery_string(payload.get("label"))
-    url = clean_discovery_string(payload.get("url"))
-    if not label or not url:
-        return None
-
-    return {"label": label, "url": url}
-
-
-def normalize_discovery_preview_items(items):
-    preview_items = []
-    if not isinstance(items, list):
-        return preview_items
-
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-
-        title = clean_discovery_string(item.get("title"))
-        url = clean_discovery_string(item.get("url"))
-        if not title or not url:
-            continue
-
-        preview_items.append(
-            {
-                "title": title,
-                "url": url,
-                "published": clean_discovery_string(item.get("published")) or "",
-                "author": clean_discovery_string(item.get("author")) or "",
-                "badge": clean_discovery_string(item.get("badge")) or "",
-            }
-        )
-
-    return preview_items
-
-
-def normalize_discovery_feed(raw_feed: dict):
-    url = clean_discovery_string(raw_feed.get("url") or raw_feed.get("self_url"))
-    if not url:
-        return None
-
-    label = (
-        clean_discovery_string(raw_feed.get("label"))
-        or clean_discovery_string(raw_feed.get("title"))
-        or clean_discovery_string(raw_feed.get("site_name"))
-        or url
-    )
-    count = raw_feed.get("count")
-    if not isinstance(count, int):
-        count = (
-            raw_feed.get("item_count")
-            if isinstance(raw_feed.get("item_count"), int)
-            else None
-        )
-
-    score = raw_feed.get("score")
-    if not isinstance(score, (int, float)):
-        score = None
-
-    return {
-        "label": label,
-        "url": url,
-        "type": clean_discovery_string(raw_feed.get("type"))
-        or clean_discovery_string(raw_feed.get("version"))
-        or clean_discovery_string(raw_feed.get("content_type"))
-        or "feed",
-        "external": bool(raw_feed.get("external", True)),
-        "count": count,
-        "description": clean_discovery_string(raw_feed.get("description")),
-        "is_podcast": bool(raw_feed.get("is_podcast", False)),
-        "favicon": clean_discovery_string(raw_feed.get("favicon")),
-        "site_name": clean_discovery_string(raw_feed.get("site_name")),
-        "site_url": clean_discovery_string(raw_feed.get("site_url")),
-        "title": clean_discovery_string(raw_feed.get("title")),
-        "score": score,
-        "last_updated": clean_discovery_string(raw_feed.get("last_updated")),
-        "content_type": clean_discovery_string(raw_feed.get("content_type")),
-        "version": clean_discovery_string(raw_feed.get("version")),
-    }
-
-
-def deduplicate_discovery_feeds(raw_feeds):
-    unique_feeds = {}
-    for raw_feed in raw_feeds or []:
-        if not isinstance(raw_feed, dict):
-            continue
-
-        normalized_feed = normalize_discovery_feed(raw_feed)
-        if not normalized_feed:
-            continue
-
-        existing = unique_feeds.get(normalized_feed["url"])
-        if existing is None:
-            unique_feeds[normalized_feed["url"]] = normalized_feed
-            continue
-
-        existing_score = existing.get("score")
-        new_score = normalized_feed.get("score")
-        existing_count = existing.get("count") or -1
-        new_count = normalized_feed.get("count") or -1
-
-        if (new_score or -1) > (existing_score or -1) or (
-            new_score == existing_score and new_count > existing_count
-        ):
-            unique_feeds[normalized_feed["url"]] = normalized_feed
-
-    return sorted(
-        unique_feeds.values(),
-        key=lambda feed: (
-            -(feed.get("score") if feed.get("score") is not None else -1),
-            -(feed.get("count") if feed.get("count") is not None else -1),
-            (feed.get("label") or "").lower(),
-        ),
-    )
-
-
-def normalize_discovery_metadata(metadata, result_count: int):
-    cleaned_metadata = {}
-    if isinstance(metadata, dict):
-        cleaned_metadata = {
-            key: value for key, value in metadata.items() if key != "favicon_data_uri"
-        }
-    cleaned_metadata["result_count"] = result_count
-    return cleaned_metadata
-
-
-def normalize_resolved_discovery_response(mode: str, payload: dict):
-    feeds = deduplicate_discovery_feeds(payload.get("feeds") or [])
-    return {
-        "mode": mode,
-        "source": clean_discovery_string(payload.get("source")) or mode,
-        "input": clean_discovery_string(payload.get("input")) or "",
-        "entity_name": clean_discovery_string(payload.get("entity_name"))
-        or "Untitled source",
-        "entity_url": clean_discovery_string(payload.get("entity_url")),
-        "feeds": feeds,
-        "preview_items": normalize_discovery_preview_items(
-            payload.get("preview_items") or []
-        ),
-        "preview_feed_label": clean_discovery_string(payload.get("preview_feed_label")),
-        "attribution": normalize_discovery_attribution(payload.get("attribution")),
-        "metadata": normalize_discovery_metadata(payload.get("metadata"), len(feeds)),
-    }
-
-
-def normalize_feedsearch_discovery_response(
-    original_query: str, normalized_query: str, payload: dict
-):
-    feeds = deduplicate_discovery_feeds(payload.get("results") or [])
-    parsed_query = urlparse(normalized_query)
-    primary_feed = feeds[0] if feeds else {}
-
-    metadata = normalize_discovery_metadata(
-        {"query": payload.get("query") or normalized_query}, len(feeds)
-    )
-
-    return {
-        "mode": "website",
-        "source": "website",
-        "input": original_query,
-        "entity_name": primary_feed.get("site_name")
-        or primary_feed.get("title")
-        or parsed_query.hostname
-        or normalized_query,
-        "entity_url": primary_feed.get("site_url") or normalized_query,
-        "feeds": feeds,
-        "preview_items": [],
-        "preview_feed_label": None,
-        "attribution": normalize_discovery_attribution(payload.get("attribution")),
-        "metadata": metadata,
-    }
-
-
-async def fetch_discovery_service_payload(path: str, params: dict):
-    try:
-        async with httpx.AsyncClient(
-            timeout=Config.FEED_DISCOVERY_TIMEOUT_SECONDS,
-            follow_redirects=True,
-        ) as client:
-            response = await client.get(
-                f"{Config.FEED_DISCOVERY_API_BASE_URL}{path}", params=params
-            )
-    except httpx.TimeoutException as exc:
-        raise HTTPException(
-            status_code=504,
-            detail="Feed discovery service timed out. Please try again.",
-        ) from exc
-    except httpx.RequestError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail="Feed discovery service is currently unavailable.",
-        ) from exc
-
-    if response.is_error:
-        detail = "Feed discovery request failed."
-        try:
-            error_payload = response.json()
-            if isinstance(error_payload, dict):
-                detail = (
-                    clean_discovery_string(error_payload.get("detail"))
-                    or clean_discovery_string(error_payload.get("error"))
-                    or detail
-                )
-        except ValueError:
-            pass
-
-        raise HTTPException(status_code=response.status_code, detail=detail)
-
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail="Feed discovery service returned an invalid response.",
-        ) from exc
-
-    if not isinstance(payload, dict):
-        raise HTTPException(
-            status_code=502,
-            detail="Feed discovery service returned an unexpected response shape.",
-        )
-
-    return payload
-
-
 # --- Database Setup ---
 # Database functions moved to database.py module
 get_db_connection = database.get_db_connection
@@ -484,91 +223,9 @@ ensure_aware = database.ensure_aware
 get_feed_last_update = database.get_feed_last_update
 update_feed_last_update = database.update_feed_last_update
 
-
-async def get_or_create_user_category(conn, user_id: int, category_name: str):
-    normalized_name = category_name.strip()
-    existing = await conn.fetchrow(
-        "SELECT id, name, priority FROM categories WHERE user_id = $1 AND LOWER(name) = LOWER($2)",
-        user_id,
-        normalized_name,
-    )
-    if existing:
-        return existing
-
-    max_priority = await conn.fetchval(
-        "SELECT COALESCE(MAX(priority), -1) FROM categories WHERE user_id = $1",
-        user_id,
-    )
-    category_id = await conn.fetchval(
-        """
-        INSERT INTO categories (user_id, name, priority)
-        VALUES ($1, $2, $3)
-        RETURNING id
-        """,
-        user_id,
-        normalized_name,
-        max_priority + 1,
-    )
-    return await conn.fetchrow(
-        "SELECT id, name, priority FROM categories WHERE id = $1",
-        category_id,
-    )
-
-
-async def get_user_feed_by_id(conn, user_id: int, feed_id: int):
-    return await conn.fetchrow(
-        "SELECT * FROM feeds WHERE id = $1 AND user_id = $2",
-        feed_id,
-        user_id,
-    )
-
-
-async def get_user_category_by_id(conn, user_id: int, category_id: int):
-    return await conn.fetchrow(
-        "SELECT * FROM categories WHERE id = $1 AND user_id = $2",
-        category_id,
-        user_id,
-    )
-
-
-async def upsert_user_article_state(
-    conn,
-    *,
-    user_id: int,
-    article_id: int,
-    article_link: str,
-    is_read: bool | None = None,
-    is_saved: bool | None = None,
-):
-    existing = await conn.fetchrow(
-        "SELECT is_read, is_saved FROM user_article_state WHERE user_id = $1 AND article_id = $2",
-        user_id,
-        article_id,
-    )
-    final_is_read = (
-        existing["is_read"] if existing and is_read is None else bool(is_read)
-    )
-    final_is_saved = (
-        existing["is_saved"] if existing and is_saved is None else bool(is_saved)
-    )
-    await conn.execute(
-        """
-        INSERT INTO user_article_state (user_id, article_id, article_link, is_read, read_at, is_saved, saved_at)
-        VALUES ($1, $2, $3, $4, CASE WHEN $4 THEN CURRENT_TIMESTAMP ELSE NULL END, $5, CASE WHEN $5 THEN CURRENT_TIMESTAMP ELSE NULL END)
-        ON CONFLICT (user_id, article_link)
-        DO UPDATE SET
-            article_id = EXCLUDED.article_id,
-            is_read = EXCLUDED.is_read,
-            read_at = CASE WHEN EXCLUDED.is_read THEN CURRENT_TIMESTAMP ELSE user_article_state.read_at END,
-            is_saved = EXCLUDED.is_saved,
-            saved_at = CASE WHEN EXCLUDED.is_saved THEN CURRENT_TIMESTAMP ELSE NULL END
-        """,
-        user_id,
-        article_id,
-        article_link,
-        final_is_read,
-        final_is_saved,
-    )
+# get_or_create_user_category / get_user_feed_by_id /
+# get_user_category_by_id / upsert_user_article_state live in
+# backend.feed_service now (shared with the external API).
 
 
 # --- HTML Cleaning and Formatting Helper ---
@@ -857,6 +514,7 @@ async def parse_and_store_rss_feed(
                     category_id,
                     source_name,
                     conn,
+                    feed_id=feed_id,
                 )
             except Exception as e:
                 logging.warning(
@@ -928,7 +586,7 @@ async def parse_and_store_rss_feed_initial(
         try:
             for entry in list(feed.entries)[:INITIAL_IMPORT_ENTRY_LIMIT]:
                 title = getattr(entry, "title", "Untitled")
-                link = getattr(entry, "link", "#")
+                link = canonicalize_url(getattr(entry, "link", "#"))
                 description = getattr(entry, "summary", "No description available.")
 
                 thumbnail_url = DEFAULT_THUMBNAIL
@@ -982,6 +640,16 @@ async def parse_and_store_rss_feed_initial(
                     )
                     continue
                 articles_added += 1
+
+                # Group syndicated copies of the same story before filters run.
+                try:
+                    await story_dedup.assign_story_group(
+                        conn, user_id, article_id, title, description
+                    )
+                except Exception as group_err:
+                    logging.warning(
+                        f"Story grouping skipped for article {article_id}: {group_err}"
+                    )
 
                 # Process with AI filter if enabled for this category (only for NEW articles)
                 try:
@@ -1257,7 +925,7 @@ async def get_articles_for_category_db(
     conn = await get_db_connection()
 
     query = [
-        "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, COALESCE(uas.is_saved, false) AS starred",
+        "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred",
         "FROM articles a",
         'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
         "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
@@ -1303,6 +971,7 @@ async def get_articles_for_category_db(
             "category": row["category"],
             "content": row["content"],
             "source": row["source"] or "Unknown",
+            "story_group_id": str(row["story_group_id"]) if row["story_group_id"] else None,
             "starred": row["starred"],
         }
         if target_tz:
@@ -1329,7 +998,7 @@ async def get_all_articles_paginated(
 
     try:
         query = [
-            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, COALESCE(uas.is_saved, false) AS starred",
+            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred",
             "FROM articles a",
             'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
             "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
@@ -1377,6 +1046,7 @@ async def get_all_articles_paginated(
                 "category": row["category"],
                 "content": row["content"],
                 "source": row["source"] or "Unknown",
+                "story_group_id": str(row["story_group_id"]) if row["story_group_id"] else None,
                 "starred": row["starred"],
             }
             if target_tz:
@@ -1384,6 +1054,51 @@ async def get_all_articles_paginated(
             articles.append(article)
 
         return articles
+    finally:
+        await database.release_db_connection(conn)
+
+
+async def get_articles_by_ids_ordered(
+    user_id: int, article_ids: list[int], target_tz=None
+) -> list[dict]:
+    """Fetch articles by id, preserving the given order (used by For-you ranking)."""
+    if not article_ids:
+        return []
+    conn = await get_db_connection()
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred
+            FROM articles a
+            JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true
+            LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1
+            WHERE a.user_id = $1 AND a.id = ANY($2)
+            """,
+            user_id,
+            article_ids,
+        )
+        by_id = {}
+        for row in rows:
+            article = {
+                "id": row["id"],
+                "title": row["title"],
+                "link": row["link"],
+                "description": row["description"],
+                "thumbnail": row["thumbnail"],
+                "published": row["published"],
+                "published_datetime": row["published_datetime"].isoformat()
+                if row["published_datetime"]
+                else None,
+                "category": row["category"],
+                "content": row["content"],
+                "source": row["source"] or "Unknown",
+                "story_group_id": str(row["story_group_id"]) if row["story_group_id"] else None,
+                "starred": row["starred"],
+            }
+            if target_tz:
+                article = await convert_article_timezone(article, target_tz)
+            by_id[row["id"]] = article
+        return [by_id[article_id] for article_id in article_ids if article_id in by_id]
     finally:
         await database.release_db_connection(conn)
 
@@ -1559,7 +1274,21 @@ async def startup_event():
     scheduler.add_job(
         build_search_index, "interval", minutes=5
     )  # Update search index every 5 minutes
+
+    async def refresh_trending_job():
+        conn = await get_db_connection()
+        try:
+            await trending.refresh_all_trending(conn)
+        finally:
+            await database.release_db_connection(conn)
+
+    scheduler.add_job(
+        refresh_trending_job, "interval", minutes=60
+    )  # Trending topics hourly
     scheduler.start()
+
+    # First trending pass in the background so the strip has data after startup
+    asyncio.create_task(refresh_trending_job())
 
     # Load and schedule reports
     await reports.load_and_schedule_reports(scheduler)
@@ -1657,38 +1386,73 @@ async def build_search_index():
         "Skipping global search index rebuild; search now queries per-user data directly"
     )
 
+# Fuzzy-search policy constants live in filter_rules so the external API can
+# import them without pulling in the full app import chain.
+from backend.filter_rules import FUZZY_DISTANCE, FUZZY_TRIGGER_RESULTS  # noqa: E402
 
-async def search_articles(
+
+async def search_articles_with_fuzzy(
     user_id: int,
     query: str,
     category: str = None,
     feed_url: str = None,
     days: int | None = 30,
     score_threshold: float = None,
-) -> list:
-    """Search user-owned articles directly in Postgres to avoid cross-user leaks."""
+) -> tuple[list, bool, int]:
+    """
+    Search user-owned articles, returning (results, fuzzy_used, exact_count).
+
+    Uses the pg_search bm25 index (stemmed, relevance-ranked) when available;
+    falls back to ILIKE substring matching otherwise. When the exact pg_search
+    query yields fewer than FUZZY_TRIGGER_RESULTS rows and the query has loose
+    bare tokens, the loose tokens are retried once at edit-distance 1 via
+    paradedb.fuzzy_term and non-duplicate close matches are appended after the
+    exact hits. fuzzy_used is True only when that retry contributed rows;
+    exact_count is the number of hits before the retry.
+    """
     conn = await get_db_connection()
 
     try:
+        pg_search = await database.pg_search_available()
+        pg_dsl = None
+        compile_rule = parse_rule_lenient = RuleSyntaxError = None
+        if pg_search:
+            from backend.filter_rules import (
+                RuleSyntaxError,
+                _split_search_query,
+                compile_rule,
+                parse_rule_lenient,
+            )
+
+            try:
+                pg_dsl = compile_rule(query).dsl
+            except (RuleSyntaxError, ValueError):
+                pg_dsl = parse_rule_lenient(query)
+
         sql = [
-            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.source, COALESCE(uas.is_saved, false) AS starred",
+            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred",
             "FROM articles a",
             'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
             "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
             "WHERE a.user_id = $1",
         ]
+        if pg_dsl:
+            sql[0] += ", paradedb.score(a.id) AS relevance"
 
         params = [user_id]
         if days is not None:
             params.append(datetime.now(IST) - timedelta(days=days))
             sql.append(f"AND a.published_datetime >= ${len(params)}")
 
-        params.append(f"%{query}%")
-        search_param = len(params)
-
-        sql.append(
-            f"AND (a.title ILIKE ${search_param} OR a.description ILIKE ${search_param} OR a.content ILIKE ${search_param} OR a.source ILIKE ${search_param})"
-        )
+        if pg_dsl:
+            params.append(pg_dsl)
+            sql.append(f"AND a @@@ ${len(params)}::varchar")
+        else:
+            params.append(f"%{query}%")
+            search_param = len(params)
+            sql.append(
+                f"AND (a.title ILIKE ${search_param} OR a.description ILIKE ${search_param} OR a.content ILIKE ${search_param} OR a.source ILIKE ${search_param})"
+            )
 
         if category:
             params.append(category)
@@ -1698,10 +1462,63 @@ async def search_articles(
             params.append(feed_url)
             sql.append(f"AND f.url = ${len(params)}")
 
-        sql.append("ORDER BY a.published_datetime DESC LIMIT 200")
+        if pg_dsl:
+            sql.append("ORDER BY paradedb.score(a.id) DESC LIMIT 200")
+        else:
+            sql.append("ORDER BY a.published_datetime DESC LIMIT 200")
         rows = await conn.fetch("\n".join(sql), *params)
 
-        return [
+        fuzzy_used = False
+        exact_count = len(rows)
+        if pg_dsl and len(rows) < FUZZY_TRIGGER_RESULTS:
+            loose_tokens, residual_text = _split_search_query(query)
+            residual_dsl = None
+            if residual_text.strip():
+                try:
+                    residual_dsl = compile_rule(residual_text).dsl
+                except (RuleSyntaxError, ValueError):
+                    residual_dsl = "!"  # unparseable residual: skip fuzzy entirely
+            if loose_tokens and residual_dsl != "!":
+                fuzzy_sql = [
+                    "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred, paradedb.score(a.id) AS relevance",
+                    "FROM articles a",
+                    'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
+                    "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
+                    "WHERE a.user_id = $1",
+                ]
+                fuzzy_params = [user_id]
+                if days is not None:
+                    fuzzy_params.append(datetime.now(IST) - timedelta(days=days))
+                    fuzzy_sql.append(f"AND a.published_datetime >= ${len(fuzzy_params)}")
+                if residual_dsl:
+                    fuzzy_params.append(residual_dsl)
+                    fuzzy_sql.append(f"AND a @@@ ${len(fuzzy_params)}::varchar")
+                for token in loose_tokens:
+                    fuzzy_params.append(token)
+                    p = len(fuzzy_params)
+                    fuzzy_sql.append(
+                        f"AND (a.id @@@ paradedb.fuzzy_term('title', ${p}, distance => {FUZZY_DISTANCE})"
+                        f" OR a.id @@@ paradedb.fuzzy_term('description', ${p}, distance => {FUZZY_DISTANCE}))"
+                    )
+                if category:
+                    fuzzy_params.append(category)
+                    fuzzy_sql.append(f"AND a.category = ${len(fuzzy_params)}")
+                if feed_url:
+                    fuzzy_params.append(feed_url)
+                    fuzzy_sql.append(f"AND f.url = ${len(fuzzy_params)}")
+                fuzzy_sql.append("ORDER BY paradedb.score(a.id) DESC LIMIT 200")
+                try:
+                    fuzzy_rows = await conn.fetch("\n".join(fuzzy_sql), *fuzzy_params)
+                except Exception:
+                    logging.exception("Fuzzy search retry failed")
+                    fuzzy_rows = []
+                exact_ids = {row["id"] for row in rows}
+                merged = [row for row in fuzzy_rows if row["id"] not in exact_ids]
+                if merged:
+                    fuzzy_used = True
+                    rows = list(rows) + merged
+
+        results = [
             {
                 "title": row["title"],
                 "link": row["link"],
@@ -1714,12 +1531,36 @@ async def search_articles(
                 "category": row["category"],
                 "source": row["source"],
                 "starred": row["starred"],
-                "search_score": None,
+                "story_group_id": str(row["story_group_id"])
+                if row["story_group_id"]
+                else None,
+                "search_score": row.get("relevance"),
             }
             for row in rows
         ]
+        return results, fuzzy_used, exact_count
     finally:
         await database.release_db_connection(conn)
+
+
+async def search_articles(
+    user_id: int,
+    query: str,
+    category: str = None,
+    feed_url: str = None,
+    days: int | None = 30,
+    score_threshold: float = None,
+) -> list:
+    """Search user-owned articles; see search_articles_with_fuzzy."""
+    results, _fuzzy_used, _exact_count = await search_articles_with_fuzzy(
+        user_id,
+        query,
+        category=category,
+        feed_url=feed_url,
+        days=days,
+        score_threshold=score_threshold,
+    )
+    return results
 
 
 async def parse_rss_feed(rss_url: str, source_name: str = "Unknown"):
@@ -1908,6 +1749,10 @@ async def feeds(
     view: str = Query(
         "standard", description="View type: 'standard' or 'ai' for AI-filtered articles"
     ),
+    sort: str = Query(
+        "latest",
+        description="Article ordering: 'latest' (newest first, default) or 'for_you' (personalized ranking with reasons)",
+    ),
 ):
     """
     Get feeds with optional search, starred filter, AI filtering, and pagination functionality.
@@ -1921,6 +1766,7 @@ async def feeds(
     """
     user = require_request_user(request)
     effective_days = days if days is not None else (None if feed_url else 10)
+    sort_mode = sort if sort in ("latest", "for_you") else "latest"
 
     # Check cache first
     cache_key = cache.generate_cache_key(
@@ -1934,6 +1780,7 @@ async def feeds(
         limit=limit,
         offset=offset,
         view=view,
+        sort=sort_mode,
     )
     cached_result = cache.get_from_cache(cache_key)
     if cached_result is not None:
@@ -1945,23 +1792,29 @@ async def feeds(
     # Paginated mode - returns flat list with metadata
     if limit is not None:
         offset = offset or 0
-
-        # Get paginated articles
-        articles = await get_all_articles_paginated(
-            user["id"],
-            days=effective_days,
-            starred_only=starred_only,
-            limit=limit,
-            offset=offset,
-            category=category,
-            feed_url=feed_url,
-            target_tz=user_tz,
-            view=view,
+        for_you_active = (
+            sort_mode == "for_you" and not q and not starred_only and view == "standard"
         )
 
-        # Apply search filter if provided
+        # Get paginated articles (skipped for For you — it fetches its own ranked page)
+        articles = None
+        if not for_you_active:
+            articles = await get_all_articles_paginated(
+                user["id"],
+                days=effective_days,
+                starred_only=starred_only,
+                limit=limit,
+                offset=offset,
+                category=category,
+                feed_url=feed_url,
+                target_tz=user_tz,
+                view=view,
+            )
+
+        # Personalized ranking (For you): rank first, then fetch the page's
+        # rows preserving score order. Search/starred/AI views keep default behavior.
         if q:
-            search_results = await search_articles(
+            search_results, fuzzy_used, exact_count = await search_articles_with_fuzzy(
                 user["id"], q, category=category, feed_url=feed_url, days=effective_days
             )
             if starred_only:
@@ -1974,6 +1827,20 @@ async def feeds(
             # Paginate search results
             articles = search_results[offset : offset + limit]
             total_count = len(search_results)
+        elif for_you_active:
+            conn = await get_db_connection()
+            try:
+                ranked = await ranking.compute_for_you(
+                    conn, user["id"], category=category, feed_url=feed_url
+                )
+            finally:
+                await database.release_db_connection(conn)
+            total_count = len(ranked)
+            reasons_by_id = {article_id: reasons for article_id, _score, reasons in ranked}
+            page_ids = [article_id for article_id, _score, _reasons in ranked[offset : offset + limit]]
+            articles = await get_articles_by_ids_ordered(user["id"], page_ids, user_tz)
+            for article in articles:
+                article["reasons"] = reasons_by_id.get(article["id"], [])
         else:
             # Get total count
             total_count = await get_total_articles_count(
@@ -1993,6 +1860,14 @@ async def feeds(
                 "limit": limit,
                 "offset": offset,
                 "has_more": (offset + len(articles)) < total_count,
+                **(
+                    {
+                        "fuzzy_used": fuzzy_used,
+                        "fuzzy_only": fuzzy_used and exact_count == 0,
+                    }
+                    if q
+                    else {}
+                ),
             }
         )
         cache.set_in_cache(cache_key, result)
@@ -2000,7 +1875,7 @@ async def feeds(
 
     # Handle search queries (non-paginated)
     if q:
-        search_results = await search_articles(
+        search_results, _fuzzy_used, _exact_count = await search_articles_with_fuzzy(
             user["id"], q, category=category, feed_url=feed_url, days=effective_days
         )
 
@@ -2079,72 +1954,27 @@ async def discover_feeds(
     feedsearch_skip_crawl: bool = Query(False),
 ):
     user = require_request_user(request)
-    resolved_mode = normalize_discovery_mode(mode)
-    if not resolved_mode:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid discovery mode. Use smart, website, youtube, or reddit.",
+    try:
+        normalized_response = await discovery.run_discovery_search(
+            query,
+            mode,
+            include_preview=include_preview,
+            preview_limit=preview_limit,
+            reddit_limit=reddit_limit,
+            feedsearch_info=feedsearch_info,
+            feedsearch_favicon=feedsearch_favicon,
+            feedsearch_skip_crawl=feedsearch_skip_crawl,
         )
-
-    trimmed_query = query.strip()
-    if not trimmed_query:
-        raise HTTPException(status_code=400, detail="Query is required")
-
-    if resolved_mode == "website":
-        normalized_query = normalize_website_discovery_query(trimmed_query)
-        payload = await fetch_discovery_service_payload(
-            "/api/v1/feedsearch/search",
-            {
-                "url": normalized_query,
-                "info": feedsearch_info,
-                "favicon": feedsearch_favicon,
-                "skip_crawl": feedsearch_skip_crawl,
-            },
-        )
-        normalized_response = normalize_feedsearch_discovery_response(
-            trimmed_query, normalized_query, payload
-        )
-    elif resolved_mode == "youtube":
-        payload = await fetch_discovery_service_payload(
-            "/api/v1/youtube/resolve",
-            {
-                "query": trimmed_query,
-                "include_preview": include_preview,
-                "preview_limit": preview_limit,
-            },
-        )
-        normalized_response = normalize_resolved_discovery_response("youtube", payload)
-    elif resolved_mode == "reddit":
-        payload = await fetch_discovery_service_payload(
-            "/api/v1/reddit/resolve",
-            {
-                "query": trimmed_query,
-                "limit": reddit_limit,
-                "include_preview": include_preview,
-                "preview_limit": preview_limit,
-            },
-        )
-        normalized_response = normalize_resolved_discovery_response("reddit", payload)
-    else:
-        payload = await fetch_discovery_service_payload(
-            "/api/v1/resolve",
-            {
-                "query": trimmed_query,
-                "reddit_limit": reddit_limit,
-                "include_preview": include_preview,
-                "preview_limit": preview_limit,
-                "feedsearch_info": feedsearch_info,
-                "feedsearch_favicon": feedsearch_favicon,
-                "feedsearch_skip_crawl": feedsearch_skip_crawl,
-            },
-        )
-        normalized_response = normalize_resolved_discovery_response("smart", payload)
+    except discovery.DiscoveryQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except discovery.DiscoveryServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
     logging.info(
         "[FeedDiscovery] user_id=%s mode=%s query=%s feeds=%s",
         user["id"],
-        resolved_mode,
-        trimmed_query[:120],
+        normalized_response.get("mode"),
+        query.strip()[:120],
         len(normalized_response.get("feeds") or []),
     )
 
@@ -2335,6 +2165,7 @@ async def mark_articles_as_read(request: Request):
         user = require_request_user(request)
         body = await request.json()
         links = body.get("links", [])
+        opened = bool(body.get("opened", False))
 
         if not links:
             return JSONResponse({"message": "No links provided"}, status_code=400)
@@ -2355,6 +2186,7 @@ async def mark_articles_as_read(request: Request):
                     article_id=article["id"],
                     article_link=article["link"],
                     is_read=True,
+                    opened=opened,
                 )
 
             cache.invalidate_feeds_cache(user["id"])
@@ -2400,37 +2232,9 @@ async def mark_feed_articles_as_read(request: Request):
             if not feed_id:
                 return JSONResponse({"message": "Feed not found"}, status_code=404)
 
-            # Get threshold for last 7 days
-            threshold = datetime.now(IST) - timedelta(days=7)
-
-            # Get all article links from this feed that are unread (using feed_id)
-            articles = await conn.fetch(
-                """
-                SELECT a.id, a.link 
-                FROM articles a
-                LEFT JOIN user_article_state uas
-                    ON a.id = uas.article_id AND uas.user_id = $3
-                WHERE a.feed_id = $1 
-                AND a.user_id = $3
-                AND a.published_datetime > $2
-                AND (uas.is_read IS NULL OR uas.is_read = false)
-                """,
-                feed_id,
-                threshold,
-                user["id"],
+            count = await feed_service.mark_feed_articles_read_for_user(
+                conn, user["id"], feed_id
             )
-
-            # Mark all as read
-            count = 0
-            for article in articles:
-                await upsert_user_article_state(
-                    conn,
-                    user_id=user["id"],
-                    article_id=article["id"],
-                    article_link=article["link"],
-                    is_read=True,
-                )
-                count += 1
 
             # Invalidate cache
             cache.invalidate_feeds_cache(user["id"])
@@ -2473,87 +2277,53 @@ async def add_feed(request: Request):
             "fetch_full_content", False
         )  # Default to False for fast initial fetch
 
-        if not url or not category_name:
-            return JSONResponse(
-                {"error": "URL and category are required"}, status_code=400
-            )
-
-        if not url.startswith(("http://", "https://")):
-            return JSONResponse({"error": "Invalid URL format"}, status_code=400)
-
-        feed_name = name or url.split("/")[-1] or "Custom Feed"
-
         conn = await get_db_connection()
 
         try:
-            category_row = await get_or_create_user_category(
-                conn, user["id"], category_name
-            )
-
-            max_priority = await conn.fetchval(
-                "SELECT COALESCE(MAX(priority), -1) FROM feeds WHERE user_id = $1 AND category_id = $2",
+            feed_info = await feed_service.add_feed_for_user(
+                conn,
                 user["id"],
-                category_row["id"],
+                url=url,
+                category_name=category_name,
+                name=name,
+                retention_days=retention_days,
+                polling_interval=polling_interval,
+                fetch_full_content=fetch_full_content,
             )
-
-            result = await conn.execute(
-                """
-                INSERT INTO feeds (user_id, category_id, name, url, category, "isActive", priority, display_order, retention_days, polling_interval, fetch_full_content)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                ON CONFLICT (user_id, url)
-                WHERE user_id IS NOT NULL
-                DO NOTHING;
-                """,
-                user["id"],
-                category_row["id"],
-                feed_name,
-                url,
-                category_row["name"],
-                True,
-                max_priority + 1,
-                max_priority + 1,
-                retention_days,
-                polling_interval,
-                fetch_full_content,
-            )
-            if result == "INSERT 0 0":
-                return JSONResponse(
-                    {"error": "Feed with this URL already exists"}, status_code=400
-                )
-
-            feed_id = await conn.fetchval(
-                "SELECT id FROM feeds WHERE user_id = $1 AND url = $2",
-                user["id"],
-                url,
-            )
-
-            # Set next_check_at for future updates by the batch scheduler
-            next_check = datetime.now(IST) + timedelta(minutes=polling_interval)
-            await conn.execute(
-                "UPDATE feeds SET next_check_at = $1 WHERE id = $2", next_check, feed_id
-            )
-
+        except feed_service.FeedValidationError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
         except asyncpg.PostgresError as e:
             logging.exception("Database error adding feed: %s", str(e))
-            await database.release_db_connection(conn)
             return JSONResponse({"error": "Database error"}, status_code=500)
         finally:
             await database.release_db_connection(conn)
 
+        feed_id = feed_info["feed_id"]
+
         # Perform synchronous initial fetch (fast - no full-text extraction)
         try:
-            articles_added = await parse_and_store_rss_feed_initial(
-                feed_id,
-                url,
-                category_row["name"],
-                feed_name,
-                user["id"],
-                category_row["id"],
+            fetch_result = await feed_service.run_initial_feed_fetch(
+                feed_info, user["id"], fetch_fn=parse_and_store_rss_feed_initial
             )
 
             # Invalidate feed caches after adding a new feed
             cache.invalidate_feeds_cache(user["id"])
 
+            if fetch_result["fetch_blocked"]:
+                # The source blocked only the initial import; the scheduler
+                # can retry later, so report a non-fatal status.
+                return JSONResponse(
+                    {
+                        "message": "Feed added but initial fetch was blocked",
+                        "category": category_name,
+                        "url": url,
+                        "feed_id": feed_id,
+                        "articles_added": 0,
+                        "fetch_blocked": True,
+                    }
+                )
+
+            articles_added = fetch_result["articles_added"]
             return JSONResponse(
                 {
                     "message": f"Feed added successfully with {articles_added} articles",
@@ -2561,24 +2331,6 @@ async def add_feed(request: Request):
                     "url": url,
                     "feed_id": feed_id,
                     "articles_added": articles_added,
-                }
-            )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 403:
-                raise
-
-            # Keep the feed after a source blocks only the initial import. The
-            # scheduler can retry it later, and the client can show an accurate
-            # non-fatal status instead of reporting the add operation as failed.
-            cache.invalidate_feeds_cache(user["id"])
-            return JSONResponse(
-                {
-                    "message": "Feed added but initial fetch was blocked",
-                    "category": category_name,
-                    "url": url,
-                    "feed_id": feed_id,
-                    "articles_added": 0,
-                    "fetch_blocked": True,
                 }
             )
         except Exception as e:
@@ -2684,26 +2436,21 @@ async def update_feed(feed_id: int, request: Request):
             )
 
         conn = await get_db_connection()
-
-        category_row = await get_or_create_user_category(conn, user["id"], category)
-
-        # Update feed details and reset next_check_at to trigger immediate refresh
-        next_check = datetime.now(IST)
-        result = await conn.execute(
-            "UPDATE feeds SET name = $1, url = $2, category = $3, category_id = $4, priority = $5, retention_days = $6, polling_interval = $7, fetch_full_content = $8, next_check_at = $9 WHERE id = $10 AND user_id = $11",
-            name,
-            url,
-            category_row["name"],
-            category_row["id"],
-            priority,
-            retention_days,
-            polling_interval,
-            fetch_full_content,
-            next_check,
-            feed_id,
-            user["id"],
-        )
-        await database.release_db_connection(conn)
+        try:
+            result = await feed_service.update_feed_for_user(
+                conn,
+                user["id"],
+                feed_id,
+                name=name,
+                url=url,
+                category_name=category,
+                priority=priority,
+                retention_days=retention_days,
+                polling_interval=polling_interval,
+                fetch_full_content=fetch_full_content,
+            )
+        finally:
+            await database.release_db_connection(conn)
 
         if result == "UPDATE 0":
             raise HTTPException(status_code=404, detail="Feed not found")
@@ -2730,24 +2477,15 @@ async def delete_feed(feed_id: int, request: Request):
     try:
         user = require_request_user(request)
         conn = await get_db_connection()
+        try:
+            deleted = await feed_service.delete_feed_for_user(
+                conn, user["id"], feed_id
+            )
+        finally:
+            await database.release_db_connection(conn)
 
-        # Delete articles first (explicit, though CASCADE should handle this)
-        feed = await get_user_feed_by_id(conn, user["id"], feed_id)
-        if not feed:
+        if not deleted:
             raise HTTPException(status_code=404, detail="Feed not found")
-
-        await conn.execute(
-            "DELETE FROM articles WHERE feed_id = $1 AND user_id = $2",
-            feed_id,
-            user["id"],
-        )
-
-        # Delete the feed
-        await conn.execute(
-            "DELETE FROM feeds WHERE id = $1 AND user_id = $2", feed_id, user["id"]
-        )
-
-        await database.release_db_connection(conn)
 
         # No need to remove APScheduler jobs anymore - using RQ worker system
         logging.info(f"Deleted feed ID: {feed_id} and its articles")
@@ -3299,10 +3037,12 @@ async def get_filters(request: Request, category_id: int = None):
             filters = await conn.fetch(
                 """
                 SELECT f.id, f.name, f.category_id, c.name as category_name,
-                       f.filter_type, f.filter_value, f.auto_star, f.auto_notify, 
+                       f.feed_id, fd.name as feed_name, f.mode,
+                       f.filter_type, f.filter_value, f.auto_star, f.auto_notify,
                        f.enabled, f.created_at
                 FROM article_filters f
                 LEFT JOIN categories c ON f.category_id = c.id
+                LEFT JOIN feeds fd ON f.feed_id = fd.id
                 WHERE f.user_id = $1 AND (f.category_id = $2 OR f.category_id IS NULL)
                 ORDER BY f.created_at DESC
             """,
@@ -3313,10 +3053,12 @@ async def get_filters(request: Request, category_id: int = None):
             filters = await conn.fetch(
                 """
                 SELECT f.id, f.name, f.category_id, c.name as category_name,
-                       f.filter_type, f.filter_value, f.auto_star, f.auto_notify, 
+                       f.feed_id, fd.name as feed_name, f.mode,
+                       f.filter_type, f.filter_value, f.auto_star, f.auto_notify,
                        f.enabled, f.created_at
                 FROM article_filters f
                 LEFT JOIN categories c ON f.category_id = c.id
+                LEFT JOIN feeds fd ON f.feed_id = fd.id
                 WHERE f.user_id = $1
                 ORDER BY f.created_at DESC
             """,
@@ -3343,7 +3085,7 @@ async def get_filters(request: Request, category_id: int = None):
 
 @app.post("/api/filters")
 async def create_filter(request: Request):
-    """Create a new keyword or topic filter."""
+    """Create a keyword (rule), topic (AI), or mute filter."""
     try:
         user = require_request_user(request)
         body = await request.json()
@@ -3354,49 +3096,30 @@ async def create_filter(request: Request):
         auto_star = body.get("auto_star", True)
         auto_notify = body.get("auto_notify", True)
         enabled = body.get("enabled", True)
-
-        if not name or not filter_value:
-            return JSONResponse(
-                {"error": "Name and filter value are required"}, status_code=400
-            )
-
-        if filter_type not in ["keyword", "topic"]:
-            return JSONResponse(
-                {"error": "Filter type must be 'keyword' or 'topic'"}, status_code=400
-            )
+        mode = body.get("mode", "mute")
+        feed_id = body.get("feed_id")
 
         conn = await get_db_connection()
-
-        # If category_id is provided, verify it exists
-        if category_id:
-            category_exists = await conn.fetchval(
-                "SELECT id FROM categories WHERE id = $1 AND user_id = $2",
-                category_id,
+        try:
+            filter_id = await filter_service.create_filter_for_user(
+                conn,
                 user["id"],
+                name=name,
+                filter_type=filter_type,
+                filter_value=filter_value,
+                mode=mode,
+                category_id=category_id,
+                feed_id=feed_id,
+                auto_star=auto_star,
+                auto_notify=auto_notify,
+                enabled=enabled,
             )
-            if not category_exists:
-                await database.release_db_connection(conn)
-                return JSONResponse({"error": "Category not found"}, status_code=404)
-
-        # Insert filter
-        filter_id = await conn.fetchval(
-            """
-            INSERT INTO article_filters 
-            (user_id, name, category_id, filter_type, filter_value, auto_star, auto_notify, enabled)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            RETURNING id
-        """,
-            user["id"],
-            name,
-            category_id,
-            filter_type,
-            filter_value,
-            auto_star,
-            auto_notify,
-            enabled,
-        )
-
-        await database.release_db_connection(conn)
+        except FilterScopeError as e:
+            return JSONResponse({"error": str(e)}, status_code=404)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        finally:
+            await database.release_db_connection(conn)
 
         return JSONResponse(
             content={"message": "Filter created successfully", "filter_id": filter_id}
@@ -3406,9 +3129,246 @@ async def create_filter(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+SAVED_SEARCH_LIMIT = 20
+SAVED_SEARCH_BADGE_DAYS = 7
+
+
+def _saved_search_badge_terms(query_text: str) -> list[str]:
+    """Loose terms from a saved search query for the non-pg_search ILIKE fallback."""
+    quoted = re.findall(r'"([^"]+)"', query_text)
+    bare = [t for t in re.findall(r"[A-Za-z0-9_]{3,}", query_text) if t.lower() not in ("and", "or", "not")]
+    return quoted + bare
+
+
+async def _saved_search_unread_count(
+    conn,
+    user_id: int,
+    query_dsl: str | None,
+    query_text: str,
+    pg_available: bool,
+) -> int:
+    """Unread articles matching a saved search within the badge window."""
+    unread_join = """
+        FROM articles a
+        LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = a.user_id
+        WHERE a.user_id = $1 AND a.is_active
+          AND (uas.is_read IS NULL OR uas.is_read = false)
+          AND a.published_datetime > NOW() - INTERVAL '%s days'
+    """ % SAVED_SEARCH_BADGE_DAYS
+    try:
+        if pg_available and query_dsl:
+            return await conn.fetchval(
+                "SELECT count(*) " + unread_join + " AND a.id @@@ $2::varchar",
+                user_id,
+                query_dsl,
+            ) or 0
+        if pg_available or query_dsl:
+            # Vanilla-Postgres fallback: substring match on the loose terms.
+            terms = _saved_search_badge_terms(query_text)
+            if not terms:
+                return 0
+            clauses = " OR ".join(
+                f"(a.title ILIKE ${2 + i} OR a.description ILIKE ${2 + i})"
+                for i in range(len(terms))
+            )
+            return await conn.fetchval(
+                unread_join + f" AND ({clauses})", user_id, *[f"%{t}%" for t in terms]
+            ) or 0
+        # Regex-only saved search: bounded Python-side scan.
+        from backend.filter_rules import compile_rule
+
+        compiled = compile_rule(query_text)
+        if not compiled.regex_fn:
+            return 0
+        rows = await conn.fetch(
+            "SELECT title, description " + unread_join + " LIMIT 500", user_id
+        )
+        return sum(
+            1
+            for r in rows
+            if compiled.regex_fn(f"{r['title'] or ''} {r['description'] or ''}")
+        )
+    except Exception:
+        logging.exception("Saved search badge count failed")
+        return 0
+
+
+@app.get("/api/saved-searches")
+async def list_saved_searches(request: Request):
+    """List saved searches with an unread-match badge (last N days)."""
+    user = require_request_user(request)
+    conn = await get_db_connection()
+    try:
+        rows = await conn.fetch(
+            "SELECT id, name, query_text, query_dsl FROM saved_searches WHERE user_id = $1 ORDER BY created_at",
+            user["id"],
+        )
+        pg_available = await database.pg_search_available()
+        searches = []
+        for row in rows:
+            unread = await _saved_search_unread_count(
+                conn, user["id"], row["query_dsl"], row["query_text"], pg_available
+            )
+            searches.append(
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "query_text": row["query_text"],
+                    "unread_count": unread,
+                }
+            )
+        return JSONResponse({"saved_searches": searches})
+    finally:
+        await database.release_db_connection(conn)
+
+
+@app.post("/api/saved-searches")
+async def create_saved_search(request: Request):
+    """Save a named rule query. Same grammar as rule filters; compiled at save time."""
+    try:
+        user = require_request_user(request)
+        body = await request.json()
+        name = body.get("name", "").strip()
+        query_text = body.get("query_text", "").strip()
+
+        if not name or not query_text:
+            return JSONResponse(
+                {"error": "Name and query are required"}, status_code=400
+            )
+        if len(name) > 100:
+            return JSONResponse({"error": "Name must be 100 characters or fewer"}, status_code=400)
+
+        from backend.filter_rules import RuleSyntaxError, compile_rule
+
+        try:
+            query_dsl = compile_rule(query_text).dsl
+        except RuleSyntaxError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        conn = await get_db_connection()
+        try:
+            count = await conn.fetchval(
+                "SELECT count(*) FROM saved_searches WHERE user_id = $1", user["id"]
+            )
+            if count >= SAVED_SEARCH_LIMIT:
+                return JSONResponse(
+                    {"error": f"Saved search limit of {SAVED_SEARCH_LIMIT} reached"},
+                    status_code=400,
+                )
+            try:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO saved_searches (user_id, name, query_text, query_dsl)
+                    VALUES ($1, $2, $3, $4)
+                    RETURNING id, created_at
+                    """,
+                    user["id"],
+                    name,
+                    query_text,
+                    query_dsl,
+                )
+            except asyncpg.UniqueViolationError:
+                return JSONResponse(
+                    {"error": "A saved search with this name already exists"},
+                    status_code=409,
+                )
+            return JSONResponse(
+                {
+                    "message": "Saved search created",
+                    "saved_search": {
+                        "id": row["id"],
+                        "name": name,
+                        "query_text": query_text,
+                        "unread_count": 0,
+                    },
+                }
+            )
+        finally:
+            await database.release_db_connection(conn)
+    except Exception as e:
+        logging.error(f"Error creating saved search: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/saved-searches/{search_id}")
+async def update_saved_search(search_id: int, request: Request):
+    """Rename a saved search and/or update its query (recompiled)."""
+    try:
+        user = require_request_user(request)
+        body = await request.json()
+        name = body.get("name", "").strip()
+        query_text = body.get("query_text", "").strip()
+
+        if not name or not query_text:
+            return JSONResponse(
+                {"error": "Name and query are required"}, status_code=400
+            )
+        if len(name) > 100:
+            return JSONResponse({"error": "Name must be 100 characters or fewer"}, status_code=400)
+
+        from backend.filter_rules import RuleSyntaxError, compile_rule
+
+        try:
+            query_dsl = compile_rule(query_text).dsl
+        except RuleSyntaxError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        conn = await get_db_connection()
+        try:
+            try:
+                result = await conn.fetchval(
+                    """
+                    UPDATE saved_searches
+                    SET name = $1, query_text = $2, query_dsl = $3
+                    WHERE id = $4 AND user_id = $5
+                    RETURNING id
+                    """,
+                    name,
+                    query_text,
+                    query_dsl,
+                    search_id,
+                    user["id"],
+                )
+            except asyncpg.UniqueViolationError:
+                return JSONResponse(
+                    {"error": "A saved search with this name already exists"},
+                    status_code=409,
+                )
+            if not result:
+                return JSONResponse({"error": "Saved search not found"}, status_code=404)
+            return JSONResponse({"message": "Saved search updated"})
+        finally:
+            await database.release_db_connection(conn)
+    except Exception as e:
+        logging.error(f"Error updating saved search: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/saved-searches/{search_id}")
+async def delete_saved_search(search_id: int, request: Request):
+    """Delete a saved search."""
+    try:
+        user = require_request_user(request)
+        conn = await get_db_connection()
+        try:
+            result = await conn.fetchval(
+                "DELETE FROM saved_searches WHERE id = $1 AND user_id = $2 RETURNING id",
+                search_id,
+                user["id"],
+            )
+            if not result:
+                return JSONResponse({"error": "Saved search not found"}, status_code=404)
+            return JSONResponse({"message": "Saved search deleted"})
+        finally:
+            await database.release_db_connection(conn)
+    except Exception as e:
+        logging.error(f"Error deleting saved search: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.put("/api/filters/{filter_id}")
 async def update_filter(filter_id: int, request: Request):
-    """Update an existing filter."""
+    """Update an existing filter (value, flags, type, mode, and feed scope)."""
     try:
         user = require_request_user(request)
         body = await request.json()
@@ -3417,38 +3377,59 @@ async def update_filter(filter_id: int, request: Request):
         auto_star = body.get("auto_star", True)
         auto_notify = body.get("auto_notify", True)
         enabled = body.get("enabled", True)
-
-        if not name or not filter_value:
-            return JSONResponse(
-                {"error": "Name and filter value are required"}, status_code=400
-            )
+        filter_type = body.get("filter_type")  # optional; keep existing when absent
+        mode = body.get("mode")  # optional; keep existing when absent
+        feed_id_present = "feed_id" in body
+        feed_id = body.get("feed_id")  # null clears the feed scope
 
         conn = await get_db_connection()
+        try:
+            updated = await filter_service.update_filter_for_user(
+                conn,
+                user["id"],
+                filter_id,
+                name=name,
+                filter_value=filter_value,
+                auto_star=auto_star,
+                auto_notify=auto_notify,
+                enabled=enabled,
+                filter_type=filter_type,
+                mode=mode,
+                feed_id=feed_id,
+                feed_id_present=feed_id_present,
+            )
+        except FilterScopeError as e:
+            return JSONResponse({"error": str(e)}, status_code=404)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        finally:
+            await database.release_db_connection(conn)
 
-        result = await conn.execute(
-            """
-            UPDATE article_filters 
-            SET name = $1, filter_value = $2, auto_star = $3, auto_notify = $4, 
-                enabled = $5, updated_at = CURRENT_TIMESTAMP
-            WHERE id = $6 AND user_id = $7
-        """,
-            name,
-            filter_value,
-            auto_star,
-            auto_notify,
-            enabled,
-            filter_id,
-            user["id"],
-        )
-
-        await database.release_db_connection(conn)
-
-        if result == "UPDATE 0":
+        if not updated:
             return JSONResponse({"error": "Filter not found"}, status_code=404)
 
         return JSONResponse(content={"message": "Filter updated successfully"})
     except Exception as e:
         logging.error(f"Error updating filter: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/trending")
+async def get_trending_topics(request: Request, category: str = None, limit: int = 12):
+    """Trending terms in the user's recent articles, for the feeds-page strip."""
+    try:
+        user = require_request_user(request)
+        conn = await get_db_connection()
+        try:
+            items = await trending.get_trending(
+                conn, user["id"], (category or "").strip() or None,
+                max(1, min(limit, 30)),
+            )
+        finally:
+            await database.release_db_connection(conn)
+        return JSONResponse({"items": items})
+    except Exception as e:
+        logging.error(f"Error fetching trending topics: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -3458,16 +3439,14 @@ async def delete_filter(filter_id: int, request: Request):
     try:
         user = require_request_user(request)
         conn = await get_db_connection()
+        try:
+            deleted = await filter_service.delete_filter_for_user(
+                conn, user["id"], filter_id
+            )
+        finally:
+            await database.release_db_connection(conn)
 
-        result = await conn.execute(
-            "DELETE FROM article_filters WHERE id = $1 AND user_id = $2",
-            filter_id,
-            user["id"],
-        )
-
-        await database.release_db_connection(conn)
-
-        if result == "DELETE 0":
+        if not deleted:
             return JSONResponse({"error": "Filter not found"}, status_code=404)
 
         return JSONResponse(content={"message": "Filter deleted successfully"})
@@ -3554,77 +3533,16 @@ async def summarize_article(request: Request):
         if not article_link:
             return JSONResponse({"error": "Article link is required"}, status_code=400)
 
-        # Get article content from database
-        conn = await get_db_connection()
-        article = await conn.fetchrow(
-            """
-            SELECT title, description, content FROM articles WHERE user_id = $1 AND link = $2
-        """,
-            user["id"],
-            article_link,
-        )
-        await database.release_db_connection(conn)
-
-        if not article:
+        result = await summarize_article_for_user(user["id"], link=article_link)
+        if result is None:
             return JSONResponse({"error": "Article not found"}, status_code=404)
 
-        title = article["title"] or ""
-        description = article["description"] or ""
-        content = article["content"] or ""
+        return JSONResponse(content=result)
 
-        # Use AI to generate summary
-        try:
-            from openai import AsyncOpenAI
-
-            client = AsyncOpenAI(
-                api_key=Config.OPENAI_API_KEY, base_url=Config.OPENAI_BASE_URL
-            )
-
-            # Prepare content for summarization
-            # Use content if available, otherwise use description
-            text_to_summarize = content if content else description
-
-            # Strip HTML tags for cleaner summarization
-            import re
-
-            clean_text = re.sub("<[^<]+?>", "", text_to_summarize)
-            clean_text = clean_text[:3000]  # Limit to avoid token limits
-
-            system_message = """You are a helpful assistant that creates concise, informative summaries of news articles. 
-Your summaries should:
-- Capture the key points and main ideas
-- Be 3-5 sentences long
-- Be clear and easy to understand
-- Focus on facts and important details"""
-
-            user_message = f"""Please summarize this article:
-
-Title: {title}
-
-Content: {clean_text}"""
-
-            response = await client.chat.completions.create(
-                model=Config.OPENAI_MODEL,
-                messages=[
-                    {"role": "system", "content": system_message},
-                    {"role": "user", "content": user_message},
-                ],
-                max_tokens=Config.OPENAI_MAX_TOKENS,
-                temperature=Config.OPENAI_TEMPERATURE,
-            )
-
-            summary = response.choices[0].message.content.strip()
-
-            return JSONResponse(
-                content={"success": True, "summary": summary, "title": title}
-            )
-
-        except Exception as e:
-            logging.error(f"Error generating summary: {e}")
-            return JSONResponse(
-                {"error": "Failed to generate summary"}, status_code=500
-            )
-
+    except SummaryGenerationError:
+        return JSONResponse(
+            {"error": "Failed to generate summary"}, status_code=500
+        )
     except Exception as e:
         logging.error(f"Error in summarize_article: {e}")
         raise HTTPException(status_code=500, detail=str(e))
