@@ -1,4 +1,5 @@
 import type { Handle } from '@sveltejs/kit';
+import { dev } from '$app/environment';
 
 const API_BASE_URL = process.env.API_BASE_URL || 'http://localhost:8765';
 const REFRESH_COOKIE_NAME = process.env.AUTH_REFRESH_COOKIE_NAME || 'newsy_refresh_token';
@@ -96,7 +97,29 @@ function buildProxyResponse(
 	});
 }
 
+const FORM_TYPES = ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'];
+
+// SvelteKit's own origin check runs before this hook and cannot exempt a path, so
+// reader apps (form POSTs without an Origin header) need it switched off in
+// svelte.config.js. This is the same check for everything else.
+function isCrossSiteForm(request: Request, url: URL): boolean {
+	const type = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+	return (
+		!dev &&
+		!url.pathname.startsWith('/api/greader/') &&
+		['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method) &&
+		FORM_TYPES.includes(type) &&
+		request.headers.get('origin') !== url.origin
+	);
+}
+
 export const handle: Handle = async ({ event, resolve }) => {
+	if (isCrossSiteForm(event.request, event.url)) {
+		return new Response(`Cross-site ${event.request.method} form submissions are forbidden`, {
+			status: 403
+		});
+	}
+
 	if (event.url.pathname.startsWith('/api')) {
 		const targetUrl = `${API_BASE_URL}${event.url.pathname}${event.url.search}`;
 
@@ -109,8 +132,10 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 			let response = await proxyApiRequest(targetUrl, event.request, body);
 
+			// Reader apps authenticate with their own header; no session handling for them.
 			if (
 				response.status === 401 &&
+				!event.url.pathname.startsWith('/api/greader/') &&
 				!NON_REFRESHABLE_PATHS.has(event.url.pathname) &&
 				event.cookies.get(REFRESH_COOKIE_NAME)
 			) {
