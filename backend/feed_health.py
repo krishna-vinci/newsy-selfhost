@@ -55,7 +55,7 @@ async def feed_health(request: Request):
             status = "paused"
         elif row["error_count"] > 0:
             status = "failing"
-        elif row["quiet"]:
+        elif row["quiet"] and not row["url"].startswith("newsletter://"):
             status = "stale"
         else:
             status = "ok"

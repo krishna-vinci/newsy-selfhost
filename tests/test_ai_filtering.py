@@ -1,5 +1,4 @@
 import importlib
-import sys
 
 import pytest
 import pytest_asyncio
@@ -12,29 +11,11 @@ ai_client = ai_api = ai_filter = None
 
 
 @pytest.fixture(autouse=True)
-def real_modules():
-    """Other test files put stubs in sys.modules: import the real code for these
-    tests only, then put everything back."""
+def modules(real_modules):
     global ai_client, ai_api, ai_filter
-    import backend
-
-    def loaded():
-        return {k: v for k, v in sys.modules.items() if k.startswith("backend.")}
-
-    modules, attributes = loaded(), dict(vars(backend))
-    for name, module in modules.items():
-        if not getattr(module, "__file__", None):
-            del sys.modules[name]
-            vars(backend).pop(name.split(".")[1], None)
     ai_client, ai_api, ai_filter = (
         importlib.import_module(f"backend.{n}") for n in ("ai_client", "ai_api", "ai_filter")
     )
-    yield
-    for name in loaded():
-        del sys.modules[name]
-    sys.modules.update(modules)
-    vars(backend).clear()
-    vars(backend).update(attributes)
 
 
 class Fake:

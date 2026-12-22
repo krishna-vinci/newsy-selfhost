@@ -42,8 +42,8 @@
 			icon: BrainCircuit,
 			title: 'AI-powered filtering',
 			description:
-				'Connect any OpenAI-compatible model. Per-category relevance scoring, automatic summaries, and signal-from-noise filtering.',
-			detail: 'Works with local models (Ollama), OpenAI, Anthropic, or any compatible API.',
+				'Bring an OpenCode Go key. Per-category relevance scoring, automatic summaries, and signal-from-noise filtering.',
+			detail: 'A small classifier picks articles and a larger model writes summaries, with a daily token budget.',
 			accent: 'from-violet-500/20 to-purple-500/10',
 			iconBg: 'bg-violet-500/10 text-violet-600 dark:text-violet-400'
 		},

@@ -28,6 +28,9 @@ LABEL = "user/-/label/"
 ITEM_PREFIX = "tag:google.com,2005:reader/item/"
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 SORT_TIME = "COALESCE(a.published_datetime, 'epoch'::timestamptz)"
+# Apps sync with "newer than my last sync", which must not miss articles that
+# were published earlier but only fetched since.
+SEEN_TIME = f"COALESCE(a.ingested_at, {SORT_TIME})"
 BASE_FROM = (
     "FROM articles a "
     'JOIN feeds f ON f.id = a.feed_id AND f.user_id = $1 AND f."isActive" = true '
@@ -229,10 +232,10 @@ async def _query_stream(user_id: int, stream: str, params: MultiDict, limit: int
     for target in params.getlist("xt"):
         where.append(f"NOT ({_stream_condition(target, args)})")
     ascending = params.get("r") == "o"
-    for key, op in (("ot", ">="), ("nt", "<=")):
+    for key, column, op in (("ot", SEEN_TIME, ">="), ("nt", SORT_TIME, "<=")):
         if params.get(key):
             args.append(_from_usec(_number(params[key]) * 1_000_000))
-            where.append(f"{SORT_TIME} {op} ${len(args)}")
+            where.append(f"{column} {op} ${len(args)}")
     if params.get("c"):
         usec, _, last_id = params["c"].partition("_")
         args += [_from_usec(_number(usec)), _number(last_id)]

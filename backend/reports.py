@@ -36,10 +36,6 @@ def get_user_reports_dir(user_id: int) -> Path:
 # Router for reports endpoints
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
-# Always None: external_api still checks it before reloading APScheduler jobs.
-# Schedules are now picked up from the database by report_scheduler.run_due.
-_scheduler = None
-
 # --- Models ---
 
 

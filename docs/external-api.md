@@ -345,7 +345,7 @@ If extraction fails, the endpoint returns `422`.
 
 ## `POST /api/external/articles/{article_id}/summarize`
 
-Generates an AI summary (3-5 sentences) of one of your articles, using the same OpenAI-compatible configuration as the Newsy UI.
+Generates an AI summary (3-5 sentences) of one of your articles, using the same AI configuration as the Newsy UI.
 
 No request body is required.
 

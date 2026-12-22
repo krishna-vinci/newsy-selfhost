@@ -112,7 +112,7 @@ disabled, the tool response says exactly which Newsy setting to flip.
 | `for_you_feed` | Personalized ranking with per-article score + reasons |
 | `check_updates` | New-article counts since an ISO 8601 timestamp |
 | `list_notifications` | In-app notifications (filter matches, batch alerts) |
-| `summarize_article` | Server-side AI summary (needs `OPENAI_*` configured) |
+| `summarize_article` | Server-side AI summary (needs `OPENCODE_API_KEY` configured) |
 | `star_article` ⚠️ | Star/unstar (needs *Allow write operations*) |
 | `mark_articles_read` ⚠️ | Mark up to 200 articles read (needs *Allow write operations*) |
 

@@ -105,7 +105,7 @@ func RegisterLayer2(s *mcp.Server, c *newsy.Client) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "summarize_article",
-		Description: "Generate a server-side AI summary of an article (3-5 sentences).\n\nRequires the Newsy server to have OPENAI_* settings configured.",
+		Description: "Generate a server-side AI summary of an article (3-5 sentences).\n\nRequires the Newsy server to have an OpenCode API key configured.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in summarizeArticleInput) (*mcp.CallToolResult, any, error) {
 		result, err := c.Post(fmt.Sprintf("/articles/%d/summarize", in.ArticleID), nil)
 		if err != nil {

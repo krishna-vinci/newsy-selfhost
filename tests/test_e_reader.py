@@ -163,3 +163,11 @@ async def test_subscribe_edit_unsubscribe(env, monkeypatch):
     assert subs[stream]["title"] == "Renamed" and subs[stream]["categories"][0]["label"] == "News"
     await c.post(API + "/subscription/edit", data={"ac": "unsubscribe", "s": stream})
     assert len((await c.get(API + "/subscription/list")).json()["subscriptions"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_since_includes_late_fetched_articles(env):
+    since = int((NOW - timedelta(minutes=30)).timestamp())
+    refs = (await env["c"].get(API + "/stream/items/ids", params={"ot": since, "n": 100})).json()["itemRefs"]
+    # Published hours ago, but only just fetched
+    assert {int(r["id"]) for r in refs} == set(env["ids"])

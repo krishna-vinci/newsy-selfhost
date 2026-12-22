@@ -28,7 +28,7 @@ fetched feed copy across users.
 Also owns: `Dockerfile.app`, `dockerfile`, `scripts/start_app_*.sh`, `docker-compose*.yml`,
 `requirements.txt`, `.env.example`, `backend/config.py`.
 Node >= 22.19 service on `127.0.0.1:3470` using `@earendil-works/pi-ai`, provider
-`opencode-go`. `GET /health`, `GET /models`, `POST /classify`, `POST /complete`, `GET /usage`.
+`opencode-go`. `GET /health`, `GET /models`, `POST /classify`, `POST /complete`, `POST /usage`.
 Requires header `x-internal-api-key` when `INTERNAL_API_KEY` is set.
 
 Python contract (`backend/ai_client.py`), used by B and C:

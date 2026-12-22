@@ -744,7 +744,7 @@ async def fetch_all_feeds_db():
 
     try:
         active_feeds = await conn.fetch(
-            'SELECT id, user_id, category_id, name, url, category FROM feeds WHERE "isActive" = true AND user_id IS NOT NULL'
+            'SELECT id, user_id, category_id, name, url, category FROM feeds WHERE "isActive" = true AND user_id IS NOT NULL AND url ~* \'^https?://\''
         )
 
         tasks = []
@@ -1122,7 +1122,6 @@ async def get_articles_by_ids_ordered(
         for row in rows:
             article = {
                 "id": row["id"],
-                "id": row["id"],
                 "ai": article_ai(row),
                 "title": row["title"],
                 "link": row["link"],
@@ -1166,7 +1165,13 @@ async def cleanup_old_articles():
                 cutoff_date = datetime.now(IST) - timedelta(days=retention_days)
 
                 result = await conn.execute(
-                    "DELETE FROM articles WHERE feed_id = $1 AND published_datetime < $2",
+                    """
+                    DELETE FROM articles a WHERE feed_id = $1 AND published_datetime < $2
+                    -- keep what the user chose to keep
+                    AND NOT EXISTS (SELECT 1 FROM user_article_state s WHERE s.article_id = a.id AND s.is_saved)
+                    AND NOT EXISTS (SELECT 1 FROM article_tags t WHERE t.article_id = a.id)
+                    AND NOT EXISTS (SELECT 1 FROM article_notes n WHERE n.article_id = a.id)
+                    """,
                     feed["id"],
                     cutoff_date,
                 )
@@ -1205,6 +1210,7 @@ async def enqueue_due_feeds():
             FROM feeds
             WHERE "isActive" = true 
             AND next_check_at <= NOW()
+            AND url ~* '^https?://'
             ORDER BY next_check_at ASC
             LIMIT 100
         """)

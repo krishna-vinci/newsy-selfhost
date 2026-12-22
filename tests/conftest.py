@@ -58,3 +58,27 @@ async def seeded(db):
         category_id,
     )
     return {"user_id": user_id, "category_id": category_id, "feed_id": feed_id}
+
+
+@pytest.fixture
+def real_modules():
+    """Other test files put stubs in sys.modules: use the real code for one test,
+    then put everything back."""
+    import sys
+
+    import backend
+
+    def loaded():
+        return {k: v for k, v in sys.modules.items() if k.startswith("backend.")}
+
+    modules, attributes = loaded(), dict(vars(backend))
+    for name, module in modules.items():
+        if not getattr(module, "__file__", None):
+            del sys.modules[name]
+            vars(backend).pop(name.split(".")[1], None)
+    yield
+    for name in loaded():
+        del sys.modules[name]
+    sys.modules.update(modules)
+    vars(backend).clear()
+    vars(backend).update(attributes)
