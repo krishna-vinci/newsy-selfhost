@@ -237,6 +237,9 @@ async def _perform_run(run_id: int, trigger: str, destination: str, keep: int) -
             size,
             error,
         )
+        if trigger == "schedule" and filename:
+            # The dump itself worked; don't fill the disk while uploads fail
+            await asyncio.to_thread(_prune_local, keep)
         await _notify_admins(error)
         return
 
