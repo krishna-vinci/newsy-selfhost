@@ -12,6 +12,11 @@
 	import * as Tabs from '$lib/components/ui/tabs/index.js';
 	import * as Dialog from '$lib/components/ui/dialog/index.ts';
 	import TimezonePicker from '$lib/components/TimezonePicker.svelte';
+	import CategoryAiSettings from '$lib/components/settings/CategoryAiSettings.svelte';
+	import AiAccountSettings from '$lib/components/settings/AiAccountSettings.svelte';
+	import NewsletterSettings from '$lib/components/settings/NewsletterSettings.svelte';
+	import ReaderSyncHelp from '$lib/components/settings/ReaderSyncHelp.svelte';
+	import BackupSchedule from '$lib/components/settings/BackupSchedule.svelte';
 	import {
 		ChevronDown,
 		Copy,
@@ -1075,75 +1080,6 @@
 		}
 	}
 
-	// AI Filter Functions
-	async function toggleCategoryAI(category: Category) {
-		const previousEnabled = category.ai_enabled;
-		category.ai_enabled = !category.ai_enabled;
-
-		try {
-			const response = await fetch(`/api/category/${category.id}/ai-settings`, {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					ai_prompt: category.ai_prompt,
-					ai_enabled: category.ai_enabled
-				})
-			});
-
-			if (!response.ok) throw new Error('Failed to update AI filter setting');
-
-			if (category.ai_enabled) {
-				toast.success('AI filter enabled. New articles will be filtered automatically.');
-			} else {
-				toast.success('AI filter disabled.');
-			}
-		} catch (error) {
-			category.ai_enabled = previousEnabled;
-			toast.error('Failed to update AI filter setting');
-		}
-	}
-
-	async function saveAIPrompt(category: Category, prompt: string) {
-		const previousPrompt = category.ai_prompt;
-		category.ai_prompt = prompt;
-
-		try {
-			const response = await fetch(`/api/category/${category.id}/ai-settings`, {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					ai_prompt: prompt,
-					ai_enabled: category.ai_enabled
-				})
-			});
-
-			if (!response.ok) throw new Error('Failed to save AI prompt');
-
-			toast.success('AI prompt saved. New articles will be filtered automatically.');
-		} catch (error) {
-			category.ai_prompt = previousPrompt;
-			toast.error('Failed to save AI prompt');
-		}
-	}
-
-	async function reprocessCategory(categoryId: number) {
-		try {
-			toast.info('Starting reprocessing...');
-			const response = await fetch(`/api/category/${categoryId}/reprocess-ai-filter`, {
-				method: 'POST'
-			});
-
-			if (!response.ok) throw new Error('Failed to reprocess category');
-
-			const result = await response.json();
-			toast.success(
-				`Reprocessing complete! ${result.stats.matched} of ${result.stats.total} articles matched`
-			);
-		} catch (error) {
-			toast.error('Failed to reprocess category');
-		}
-	}
-
 	// Keyword/Topic Filter Functions
 	async function loadKeywordFilters() {
 		try {
@@ -2086,7 +2022,6 @@
 				</Tabs.List>
 				<Tabs.Content value="categories" class="mt-0 min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
 					<div
-						class="max-h-full overflow-y-auto"
 						use:dndzone={{ items: categoriesList }}
 						onconsider={handleDndConsider}
 						onfinalize={handleDndFinalize}
@@ -2192,94 +2127,54 @@
 							</div>
 						{/each}
 					</div>
+					{#if showCategorySettingsModal && activeTab === 'categories'}
+						<NewsletterSettings categories={categoriesList} />
+					{/if}
 				</Tabs.Content>
 				<Tabs.Content value="ai-filters" class="mt-0 min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
 					<div class="w-full">
-						<div class="mb-4 flex gap-2 border-b">
+						<div class="mb-4 flex gap-1 overflow-x-auto border-b sm:gap-2">
 							<button
 								type="button"
-								class="px-4 py-2 text-sm font-medium transition-colors {aiFilterSubTab === 'prompt'
+								class="shrink-0 px-2 py-2 text-sm font-medium transition-colors sm:px-4 {aiFilterSubTab === 'prompt'
 									? 'border-b-2 border-primary text-foreground'
 									: 'text-muted-foreground hover:text-foreground'}"
-								onclick={() => (aiFilterSubTab = 'prompt')}>Prompt-Based Filter</button
+								onclick={() => (aiFilterSubTab = 'prompt')}>Category filters</button
 							>
 							<button
 								type="button"
-								class="px-4 py-2 text-sm font-medium transition-colors {aiFilterSubTab ===
+								class="shrink-0 px-2 py-2 text-sm font-medium transition-colors sm:px-4 {aiFilterSubTab ===
 								'keywords'
 									? 'border-b-2 border-primary text-foreground'
 									: 'text-muted-foreground hover:text-foreground'}"
 								onclick={() => (aiFilterSubTab = 'keywords')}>Keywords & Topics</button
 							>
+							<button
+								type="button"
+								class="shrink-0 px-2 py-2 text-sm font-medium transition-colors sm:px-4 {aiFilterSubTab ===
+								'account'
+									? 'border-b-2 border-primary text-foreground'
+									: 'text-muted-foreground hover:text-foreground'}"
+								onclick={() => (aiFilterSubTab = 'account')}>AI account</button
+							>
 						</div>
 						{#if aiFilterSubTab === 'prompt'}
-							<div class="space-y-4 p-4">
-								<p class="mb-2 text-sm text-muted-foreground">
-									Enable AI filtering to define a custom prompt for each category.
-								</p>
-								<div class="max-h-[50vh] space-y-4 overflow-y-auto sm:max-h-[60vh]">
+							{#if activeTab === 'ai-filters'}
+								<div class="space-y-3 sm:px-4">
+									<p class="text-sm text-muted-foreground">
+										AI only runs in categories where you turn it on.
+									</p>
 									{#each categoriesList as category (category.id)}
-										<div class="space-y-3 rounded-lg border border-border bg-background p-4">
-											<div class="flex items-center justify-between">
-												<div class="flex items-center gap-3">
-													<h5 class="font-medium">{category.name}</h5>
-													{#if category.ai_enabled}
-														<span class="rounded bg-green-500/10 px-2 py-1 text-xs text-green-500"
-															>Active</span
-														>
-													{:else}
-														<span class="rounded bg-muted px-2 py-1 text-xs text-muted-foreground"
-															>Inactive</span
-														>
-													{/if}
-												</div>
-												<Switch.Switch
-													checked={category.ai_enabled}
-													onCheckedChange={() => toggleCategoryAI(category)}
-												/>
-											</div>
-											{#if category.ai_enabled || category.ai_prompt}
-												<div class="space-y-2">
-													<label class="text-xs font-medium text-muted-foreground"
-														>Filter Prompt</label
-													>
-													<textarea
-														bind:value={category.ai_prompt}
-														placeholder="e.g., I'm interested in articles about artificial intelligence, machine learning, and software development..."
-														class="min-h-[80px] w-full resize-none rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-														onblur={() => {
-															if (category.ai_prompt !== null && category.ai_prompt.trim() !== '') {
-																saveAIPrompt(category, category.ai_prompt);
-															}
-														}}
-													></textarea>
-													<div class="flex gap-2">
-														<Button
-															size="sm"
-															variant="outline"
-															onclick={() => {
-																if (category.ai_prompt) {
-																	saveAIPrompt(category, category.ai_prompt);
-																}
-															}}
-															disabled={!category.ai_prompt || category.ai_prompt.trim() === ''}
-															>Save Prompt</Button
-														>
-														<Button
-															size="sm"
-															variant="secondary"
-															onclick={() => reprocessCategory(category.id)}
-															disabled={!category.ai_enabled || !category.ai_prompt}
-															title="Filter existing articles with current prompt"
-															>Reprocess Existing Articles</Button
-														>
-													</div>
-												</div>
-											{/if}
-										</div>
+										<CategoryAiSettings {category} />
+									{:else}
+										<p class="text-sm text-muted-foreground">Add a category first.</p>
 									{/each}
 								</div>
-							</div>
+							{/if}
+						{:else if aiFilterSubTab === 'account'}
+							{#if activeTab === 'ai-filters'}
+								<div class="sm:px-4"><AiAccountSettings /></div>
+							{/if}
 						{:else}
 							<div class="space-y-4 p-4">
 								<div class="mb-4 flex items-center justify-between">
@@ -2608,6 +2503,9 @@
 				</Tabs.Content>
 				<Tabs.Content value="api" class="mt-0 min-h-0 flex-1 overflow-y-auto">
 					<div class="space-y-4 p-4 sm:p-5">
+						{#if activeTab === 'api'}
+							<ReaderSyncHelp username={$page.data.auth?.user?.username ?? ''} />
+						{/if}
 						{#if isLoadingExternalApiConfig && !externalApiConfig}
 							<div class="flex items-center justify-center py-12 text-sm text-muted-foreground">
 								<Loader2 class="mr-2 h-4 w-4 animate-spin" />
@@ -2930,6 +2828,9 @@
 									{/if}
 								{/if}
 							</div>
+							{#if activeTab === 'backup'}
+								<BackupSchedule onran={loadBackups} />
+							{/if}
 						{/if}
 
 						<!-- Data Export Section -->
