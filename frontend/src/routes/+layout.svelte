@@ -12,6 +12,7 @@
 
 	import { openAuthDialog } from '$lib/stores/auth-dialog.ts';
 	import { toggleMode } from 'mode-watcher';
+	import { setOfflineUser, syncOffline } from '$lib/components/article/offline.ts';
 	import Button from '$lib/components/ui/button/index.svelte';
 
 	let { children, data } = $props();
@@ -21,6 +22,14 @@
 		() => data.auth.isAuthenticated && !authPagePaths.includes($page.url.pathname)
 	);
 	const hideMarketingAuthActions = $derived(isLandingRoute);
+
+	// Offline copies belong to one user: wiped on sign-out and on a change of user.
+	const userId = $derived<number | null>(data.auth.user?.id ?? null);
+	$effect(() => {
+		setOfflineUser(userId)
+			.then(syncOffline)
+			.catch((error) => console.error('Offline storage unavailable:', error));
+	});
 
 	onMount(() => {
 		if (window.isSecureContext && 'serviceWorker' in navigator) {

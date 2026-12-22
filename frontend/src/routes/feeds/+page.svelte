@@ -35,7 +35,15 @@
 	import * as Sidebar from '$lib/components/ui/sidebar/index.js';
 	import FeedSidebar from '$lib/components/FeedSidebar.svelte';
 	import KeyboardShortcutsDialog from '$lib/components/KeyboardShortcutsDialog.svelte';
-	import YoutubeEmbed from '$lib/components/YoutubeEmbed.svelte';
+	import AiBadge from '$lib/components/article/AiBadge.svelte';
+	import AiStatusBanner from '$lib/components/article/AiStatusBanner.svelte';
+	import UnsureList from '$lib/components/article/UnsureList.svelte';
+	import TagsAndNote from '$lib/components/article/TagsAndNote.svelte';
+	import TagBrowser from '$lib/components/article/TagBrowser.svelte';
+	import ArticleContent from '$lib/components/article/ArticleContent.svelte';
+	import FeedHealthLink from '$lib/components/article/FeedHealthLink.svelte';
+	import { isNewsletter, loadAiCategories, type AiInfo } from '$lib/components/article/ai.ts';
+	import { removeOffline, saveOffline } from '$lib/components/article/offline.ts';
 	import { settings } from '$lib/stores/settings.ts';
 
 	let { data }: { data: PageData } = $props();
@@ -67,6 +75,8 @@
 
 	type ViewMode = 'card' | 'headline' | 'column';
 	type FeedItem = {
+		id?: number;
+		ai?: AiInfo | null;
 		title: string;
 		link: string;
 		description: string;
@@ -302,6 +312,43 @@
 		isSearchMode ? searchResults.flatMap((cat) => cat.feed_items).length : 0
 	);
 
+	// AI filtering: category name → id, for categories that use it
+	let aiCategories = $state<Record<string, number>>({});
+	const hasAi = $derived(Object.keys(aiCategories).length > 0);
+	onMount(async () => {
+		aiCategories = await loadAiCategories();
+	});
+
+	function applyFeedback(articleId: number, status: AiInfo['status']) {
+		if (viewType === 'ai' && status !== 'match') {
+			allArticles = allArticles.filter((a) => a.id !== articleId);
+			return;
+		}
+		const article = allArticles.find((a) => a.id === articleId);
+		if (article?.ai) article.ai.status = status;
+	}
+
+	// Open an article from the unsure or tag lists, which carry fewer fields
+	function openListedArticle(item: {
+		id?: number;
+		article_id?: number;
+		title: string;
+		link: string;
+		source: string;
+		published_datetime?: string;
+	}) {
+		openArticleModal({
+			description: '',
+			thumbnail: '',
+			published: '',
+			published_datetime: '',
+			starred: false,
+			category: '',
+			...item,
+			id: item.id ?? item.article_id
+		});
+	}
+
 	// Functions
 	async function loadArticleContent(url: string) {
 		isLoadingContent = true;
@@ -339,6 +386,7 @@
 	}
 
 	async function handleConfigChanged() {
+		aiCategories = await loadAiCategories();
 		await invalidateAll();
 	}
 
@@ -590,6 +638,8 @@
 			}
 
 			toast.success(article.starred ? 'Article starred!' : 'Article unstarred');
+			if (article.starred) saveOffline(article);
+			else removeOffline(article.link);
 
 			// Mark as read when starring
 			await markAsRead([article.link]);
@@ -755,7 +805,9 @@
 				// Open current article in new tab
 				event.preventDefault();
 				if (viewMode === 'column' && filteredArticles[selectedColumnIndex]) {
-					window.open(filteredArticles[selectedColumnIndex].link, '_blank', 'noopener,noreferrer');
+					const current = filteredArticles[selectedColumnIndex];
+					if (isNewsletter(current.link)) openArticleModal(current);
+					else window.open(current.link, '_blank', 'noopener,noreferrer');
 				}
 				break;
 
@@ -1137,6 +1189,10 @@
 				onscroll={handleFeedScroll}
 			>
 				<div class="px-4 py-4 sm:px-6 sm:py-6 md:px-8 md:py-8">
+					{#if hasAi}
+						<AiStatusBanner />
+					{/if}
+
 					<!-- Header -->
 					<div class="mb-6 flex flex-col gap-3 md:mb-8 md:gap-4">
 						<div
@@ -1284,6 +1340,15 @@
 										</Badge>
 									{/if}
 								</div>
+
+								{#if hasAi}
+									<UnsureList
+										onRead={openListedArticle}
+										onChanged={() => loadInitialArticles()}
+									/>
+								{/if}
+								<TagBrowser onRead={openListedArticle} />
+								<FeedHealthLink />
 
 								<!-- View Mode Toggle -->
 								<div class="ml-auto flex gap-2 sm:ml-0">
@@ -1447,6 +1512,14 @@
 													>
 												</div>
 												<h3 class="mt-2 line-clamp-2 text-lg leading-tight">{article.title}</h3>
+												{#if article.ai && article.id}
+													<AiBadge
+														ai={article.ai}
+														articleId={article.id}
+														categoryId={aiCategories[article.category]}
+														onFeedback={(status) => applyFeedback(article.id!, status)}
+													/>
+												{/if}
 												{#if sortMode === 'for_you' && article.reasons?.length}
 													<div class="mt-1.5 flex flex-wrap gap-1.5">
 														{#each article.reasons.slice(0, 2) as reason (reason)}
@@ -1490,16 +1563,18 @@
 												>
 													<Eye class="size-4" />
 												</Button>
-												<Button
-													variant="outline"
-													size="icon-sm"
-													href={article.link}
-													target="_blank"
-													rel="noopener noreferrer"
-													title="Open in new tab"
-												>
-													<ExternalLink class="size-4" />
-												</Button>
+												{#if !isNewsletter(article.link)}
+													<Button
+														variant="outline"
+														size="icon-sm"
+														href={article.link}
+														target="_blank"
+														rel="noopener noreferrer"
+														title="Open in new tab"
+													>
+														<ExternalLink class="size-4" />
+													</Button>
+												{/if}
 											</div>
 											{#if article.storyMembers?.length}
 												<div class="mt-1 border-t pt-3">
@@ -1516,14 +1591,20 @@
 													{#if expandedStories.has(article.story_group_id!)}
 														<div class="mt-2 space-y-1.5">
 															{#each article.storyMembers as member}
-																<a
-																	href={member.link}
+																<svelte:element
+																	this={isNewsletter(member.link) ? 'button' : 'a'}
+																	href={isNewsletter(member.link) ? undefined : member.link}
+																	type={isNewsletter(member.link) ? 'button' : undefined}
+																	role={isNewsletter(member.link) ? 'button' : 'link'}
 																	target="_blank"
 																	rel="noopener noreferrer"
-																	class="block truncate text-xs text-muted-foreground hover:text-foreground"
+																	onclick={isNewsletter(member.link)
+																		? () => openArticleModal(member)
+																		: undefined}
+																	class="block w-full truncate text-left text-xs text-muted-foreground hover:text-foreground"
 																>
 																	<span class="font-medium">{member.source}</span> — {member.title}
-																</a>
+																</svelte:element>
 															{/each}
 														</div>
 													{/if}
@@ -1573,6 +1654,14 @@
 												<span>&bull;</span>
 												<span>{formatPublishedDate(article.published_datetime, timezone)}</span>
 											</div>
+											{#if article.ai && article.id}
+												<AiBadge
+													ai={article.ai}
+													articleId={article.id}
+													categoryId={aiCategories[article.category]}
+													onFeedback={(status) => applyFeedback(article.id!, status)}
+												/>
+											{/if}
 										</div>
 										<div class="flex shrink-0 flex-wrap gap-2">
 											<Button
@@ -1600,16 +1689,18 @@
 											>
 												<Eye class="size-4" />
 											</Button>
-											<Button
-												variant="ghost"
-												size="icon-sm"
-												href={article.link}
-												target="_blank"
-												rel="noopener noreferrer"
-												title="Open in new tab"
-											>
-												<ExternalLink class="size-4" />
-											</Button>
+											{#if !isNewsletter(article.link)}
+												<Button
+													variant="ghost"
+													size="icon-sm"
+													href={article.link}
+													target="_blank"
+													rel="noopener noreferrer"
+													title="Open in new tab"
+												>
+													<ExternalLink class="size-4" />
+												</Button>
+											{/if}
 										</div>
 									</li>
 								{/each}
@@ -1703,6 +1794,14 @@
 													>
 												</div>
 												<h3 class="line-clamp-2 text-base leading-snug">{article.title}</h3>
+												{#if article.ai && article.id}
+													<AiBadge
+														ai={article.ai}
+														articleId={article.id}
+														categoryId={aiCategories[article.category]}
+														onFeedback={(status) => applyFeedback(article.id!, status)}
+													/>
+												{/if}
 											</div>
 											<Button
 												variant="ghost"
@@ -1791,32 +1890,44 @@
 													>
 														<Sparkles class="size-4" />
 													</Button>
-													<Button
-														variant="outline"
-														size="icon-sm"
-														onclick={() =>
-															copyToClipboard(
-																filteredArticles[selectedColumnIndex].link,
-																'Link copied to clipboard!'
-															)}
-														title="Copy link"
-													>
-														<Copy class="size-4" />
-													</Button>
-													<Button
-														variant="outline"
-														size="icon-sm"
-														href={filteredArticles[selectedColumnIndex].link}
-														target="_blank"
-														rel="noopener noreferrer"
-														title="Open in new tab"
-													>
-														<ExternalLink class="size-4" />
-													</Button>
+													{#if !isNewsletter(filteredArticles[selectedColumnIndex].link)}
+														<Button
+															variant="outline"
+															size="icon-sm"
+															onclick={() =>
+																copyToClipboard(
+																	filteredArticles[selectedColumnIndex].link,
+																	'Link copied to clipboard!'
+																)}
+															title="Copy link"
+														>
+															<Copy class="size-4" />
+														</Button>
+													{/if}
+													{#if !isNewsletter(filteredArticles[selectedColumnIndex].link)}
+														<Button
+															variant="outline"
+															size="icon-sm"
+															href={filteredArticles[selectedColumnIndex].link}
+															target="_blank"
+															rel="noopener noreferrer"
+															title="Open in new tab"
+														>
+															<ExternalLink class="size-4" />
+														</Button>
+													{/if}
 												</div>
 											</div>
 											<Separator />
-											<YoutubeEmbed htmlContent={articleContent} />
+											<ArticleContent
+												link={filteredArticles[selectedColumnIndex].link}
+												content={articleContent}
+											/>
+											{#if filteredArticles[selectedColumnIndex].id}
+												{#key filteredArticles[selectedColumnIndex].id}
+													<TagsAndNote articleId={filteredArticles[selectedColumnIndex].id!} />
+												{/key}
+											{/if}
 										</div>
 									{/if}
 								</Card>
@@ -1864,7 +1975,11 @@
 
 <!-- Article Modal -->
 {#if selectedArticle}
-	<Dialog bind:open={modalOpen} title={selectedArticle.title}>
+	<Dialog
+		bind:open={modalOpen}
+		title={selectedArticle.title}
+		class="max-h-[95vh] overflow-y-auto"
+	>
 		<div class="flex flex-col gap-4">
 			<div class="flex flex-col gap-3 sm:flex-row sm:items-center">
 				<Badge variant="secondary">{selectedArticle.source}</Badge>
@@ -1872,26 +1987,30 @@
 					>{formatPublishedDate(selectedArticle.published_datetime, timezone)}</span
 				>
 				<div class="flex items-center gap-2 sm:ml-auto">
-					<Button
-						variant="outline"
-						size="icon-sm"
-						onclick={() => copyToClipboard(selectedArticle!.link, 'Link copied to clipboard!')}
-						aria-label="Copy link"
-						title="Copy link"
-					>
-						<Copy class="size-4" />
-					</Button>
-					<Button
-						variant="outline"
-						size="icon-sm"
-						href={selectedArticle.link}
-						target="_blank"
-						rel="noopener noreferrer"
-						aria-label="Open in new tab"
-						title="Open in new tab"
-					>
-						<ExternalLink class="size-4" />
-					</Button>
+					{#if !isNewsletter(selectedArticle.link)}
+						<Button
+							variant="outline"
+							size="icon-sm"
+							onclick={() => copyToClipboard(selectedArticle!.link, 'Link copied to clipboard!')}
+							aria-label="Copy link"
+							title="Copy link"
+						>
+							<Copy class="size-4" />
+						</Button>
+					{/if}
+					{#if !isNewsletter(selectedArticle.link)}
+						<Button
+							variant="outline"
+							size="icon-sm"
+							href={selectedArticle.link}
+							target="_blank"
+							rel="noopener noreferrer"
+							aria-label="Open in new tab"
+							title="Open in new tab"
+						>
+							<ExternalLink class="size-4" />
+						</Button>
+					{/if}
 				</div>
 			</div>
 			{#if isLoadingContent}
@@ -1900,8 +2019,13 @@
 				</div>
 			{:else}
 				<div class="max-h-[60vh] overflow-auto sm:max-h-[70vh]">
-					<YoutubeEmbed htmlContent={articleContent} />
+					<ArticleContent link={selectedArticle.link} content={articleContent} />
 				</div>
+			{/if}
+			{#if selectedArticle.id}
+				{#key selectedArticle.id}
+					<TagsAndNote articleId={selectedArticle.id} />
+				{/key}
 			{/if}
 		</div>
 	</Dialog>
@@ -1983,17 +2107,19 @@
 						<FileText class="mr-2 h-4 w-4" />
 						Read Full Article
 					</Button>
-					<Button
-						variant="outline"
-						size="sm"
-						href={summaryArticle.link}
-						target="_blank"
-						rel="noopener noreferrer"
-						class="w-full sm:w-auto"
-					>
-						<ExternalLink class="mr-2 h-4 w-4" />
-						Open Original
-					</Button>
+					{#if !isNewsletter(summaryArticle.link)}
+						<Button
+							variant="outline"
+							size="sm"
+							href={summaryArticle.link}
+							target="_blank"
+							rel="noopener noreferrer"
+							class="w-full sm:w-auto"
+						>
+							<ExternalLink class="mr-2 h-4 w-4" />
+							Open Original
+						</Button>
+					{/if}
 				</div>
 			{/if}
 		</div>
