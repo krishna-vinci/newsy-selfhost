@@ -3,9 +3,14 @@ Backup, Restore, Export, and OPML module for RSS Newsapp
 Handles database backups, data exports, OPML import/export, and feed reordering
 """
 
+import asyncio
 import os
 import logging
+import re
+import shutil
 import subprocess
+import tempfile
+import zlib
 import json
 import csv
 import io
@@ -60,133 +65,154 @@ async def get_db_connection():
 
 # --- Backup Functions ---
 
+# Strict allow-list: no separators or dots, so a name can never leave BACKUPS_DIR
+BACKUP_NAME_RE = re.compile(r"backup_[A-Za-z0-9_-]+\.sql\.gz")
 
-def create_backup_filename() -> str:
-    """Generate a timestamped backup filename"""
+
+class BackupError(Exception):
+    """pg_dump or psql failed. The message is for logs and admins."""
+
+
+def create_backup_filename(scheduled: bool = False) -> str:
+    """Generate an unused timestamped backup filename"""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return f"backup_{timestamp}.sql.gz"
+    suffix = "_scheduled" if scheduled else ""
+    name = f"backup_{timestamp}{suffix}.sql.gz"
+    counter = 1
+    while (BACKUPS_DIR / name).exists():
+        name = f"backup_{timestamp}_{counter}{suffix}.sql.gz"
+        counter += 1
+    return name
 
 
-def run_pg_dump() -> Path:
+def backup_path(filename: str) -> Path:
+    """Resolve a client-supplied filename to an existing backup, else 404"""
+    backup_file = BACKUPS_DIR / filename
+    if not BACKUP_NAME_RE.fullmatch(filename) or not backup_file.is_file():
+        raise HTTPException(status_code=404, detail="Backup file not found")
+    return backup_file
+
+
+def _pg_command(program: str, dbname: str) -> tuple[list[str], dict]:
+    env = os.environ.copy()
+    env["PGPASSWORD"] = str(Config.DB_PASSWORD or "")
+    cmd = [
+        program,
+        "-h",
+        str(Config.DB_HOST),
+        "-p",
+        str(Config.DB_PORT),
+        "-U",
+        str(Config.DB_USER),
+        "-d",
+        dbname,
+    ]
+    return cmd, env
+
+
+def _stderr_tail(stderr_file) -> str:
+    stderr_file.seek(0)
+    return stderr_file.read().decode(errors="replace").strip()[-1000:]
+
+
+def run_pg_dump(scheduled: bool = False) -> Path:
     """Create a PostgreSQL backup using pg_dump"""
-    backup_file = BACKUPS_DIR / create_backup_filename()
+    backup_file = BACKUPS_DIR / create_backup_filename(scheduled)
+    # Hidden until complete, so a partial dump is never listed or restorable
+    partial = backup_file.with_name(f".{backup_file.name}.partial")
+
+    cmd, env = _pg_command("pg_dump", Config.DB_NAME)
+    cmd += ["--format=plain", "--no-owner", "--no-privileges"]
 
     try:
-        # Set environment for PostgreSQL password
-        env = os.environ.copy()
-        env["PGPASSWORD"] = Config.DB_PASSWORD
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(
+                cmd, env=env, stdout=subprocess.PIPE, stderr=errors
+            ) as process:
+                with gzip.open(partial, "wb") as out:
+                    shutil.copyfileobj(process.stdout, out)
+            if process.returncode != 0:
+                raise BackupError(f"pg_dump failed: {_stderr_tail(errors)}")
+        partial.replace(backup_file)
+    except OSError as e:
+        raise BackupError(f"Backup could not be written: {e}") from e
+    finally:
+        partial.unlink(missing_ok=True)
 
-        # Run pg_dump and compress output
-        dump_cmd = [
-            "pg_dump",
-            "-h",
-            Config.DB_HOST,
-            "-p",
-            Config.DB_PORT,
-            "-U",
-            Config.DB_USER,
-            "-d",
-            Config.DB_NAME,
-            "--format=plain",
-            "--no-owner",
-            "--no-privileges",
-        ]
+    logging.info(f"Backup created: {backup_file}")
+    return backup_file
 
-        # Run pg_dump and compress
-        with gzip.open(backup_file, "wb") as f:
-            result = subprocess.run(
-                dump_cmd,
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _admin_sql(sql: str) -> None:
+    cmd, env = _pg_command("psql", "postgres")
+    result = subprocess.run(
+        cmd + ["-X", "-v", "ON_ERROR_STOP=1", "-c", sql], env=env, capture_output=True
+    )
+    if result.returncode != 0:
+        raise BackupError(result.stderr.decode(errors="replace").strip()[-1000:])
+
+
+def _load_dump(backup_file: Path, dbname: str) -> None:
+    cmd, env = _pg_command("psql", dbname)
+    cmd += ["-X", "--quiet", "-v", "ON_ERROR_STOP=1"]
+    with tempfile.TemporaryFile() as errors:
+        with gzip.open(backup_file, "rb") as dump:
+            with subprocess.Popen(
+                cmd,
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=True,
-            )
-            f.write(result.stdout)
-
-        logging.info(f"Backup created: {backup_file}")
-        return backup_file
-
-    except subprocess.CalledProcessError as e:
-        logging.error(f"Backup failed: {e.stderr.decode()}")
-        raise HTTPException(
-            status_code=500, detail=f"Backup failed: {e.stderr.decode()}"
-        )
-    except Exception as e:
-        logging.error(f"Backup error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Backup error: {str(e)}")
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
+            ) as process:
+                try:
+                    for number, line in enumerate(dump):
+                        # pg_dump 17+ writes this; older servers reject it
+                        if number < 40 and line == b"SET transaction_timeout = 0;\n":
+                            continue
+                        process.stdin.write(line)
+                    process.stdin.close()
+                except BrokenPipeError:
+                    pass  # psql stopped on an error, reported below
+                except Exception:
+                    # A damaged file must not be committed as a short restore
+                    process.kill()
+                    raise
+        if process.returncode != 0:
+            raise BackupError(f"psql failed: {_stderr_tail(errors)}")
 
 
 def run_pg_restore(backup_file: Path):
-    """Restore a PostgreSQL backup using psql"""
+    """Restore a PostgreSQL backup using psql.
+
+    The dump is loaded into a scratch database first and only swapped in once it
+    loaded completely, so a bad backup leaves the current data alone.
+    """
+    scratch = f"{Config.DB_NAME}_restore"
+    drop_scratch = f"DROP DATABASE IF EXISTS {_quote_ident(scratch)} WITH (FORCE)"
     try:
-        # Set environment for PostgreSQL password
-        env = os.environ.copy()
-        env["PGPASSWORD"] = Config.DB_PASSWORD
+        _admin_sql(drop_scratch)
+        _admin_sql(f"CREATE DATABASE {_quote_ident(scratch)} TEMPLATE template0")
+        try:
+            logging.info("Restoring backup...")
+            _load_dump(backup_file, scratch)
+        except Exception:
+            _admin_sql(drop_scratch)
+            raise
+        _admin_sql(
+            f"DROP DATABASE IF EXISTS {_quote_ident(Config.DB_NAME)} WITH (FORCE)"
+        )
+        _admin_sql(
+            f"ALTER DATABASE {_quote_ident(scratch)} "
+            f"RENAME TO {_quote_ident(Config.DB_NAME)}"
+        )
+    except (OSError, EOFError, zlib.error) as e:
+        raise BackupError(f"Backup file could not be read: {e}") from e
 
-        # Drop and recreate database
-        logging.info("Dropping and recreating database...")
-
-        # Drop database
-        drop_cmd = [
-            "psql",
-            "-h",
-            Config.DB_HOST,
-            "-p",
-            Config.DB_PORT,
-            "-U",
-            Config.DB_USER,
-            "-d",
-            "postgres",
-            "-c",
-            f"DROP DATABASE IF EXISTS {Config.DB_NAME};",
-        ]
-        subprocess.run(drop_cmd, env=env, check=True, capture_output=True)
-
-        # Create database
-        create_cmd = [
-            "psql",
-            "-h",
-            Config.DB_HOST,
-            "-p",
-            Config.DB_PORT,
-            "-U",
-            Config.DB_USER,
-            "-d",
-            "postgres",
-            "-c",
-            f"CREATE DATABASE {Config.DB_NAME};",
-        ]
-        subprocess.run(create_cmd, env=env, check=True, capture_output=True)
-
-        # Restore backup
-        logging.info("Restoring backup...")
-
-        with gzip.open(backup_file, "rb") as f:
-            restore_cmd = [
-                "psql",
-                "-h",
-                Config.DB_HOST,
-                "-p",
-                Config.DB_PORT,
-                "-U",
-                Config.DB_USER,
-                "-d",
-                Config.DB_NAME,
-                "--quiet",
-            ]
-            subprocess.run(
-                restore_cmd, env=env, stdin=f, check=True, capture_output=True
-            )
-
-        logging.info(f"Database restored from {backup_file}")
-
-    except subprocess.CalledProcessError as e:
-        error_msg = e.stderr.decode() if e.stderr else str(e)
-        logging.error(f"Restore failed: {error_msg}")
-        raise HTTPException(status_code=500, detail=f"Restore failed: {error_msg}")
-    except Exception as e:
-        logging.error(f"Restore error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Restore error: {str(e)}")
+    logging.info(f"Database restored from {backup_file}")
 
 
 # --- API Endpoints ---
@@ -196,19 +222,18 @@ def run_pg_restore(backup_file: Path):
 async def create_backup():
     """Create a new database backup"""
     try:
-        backup_file = run_pg_dump()
-        file_size = backup_file.stat().st_size
+        backup_file = await asyncio.to_thread(run_pg_dump)
+    except BackupError as e:
+        logging.error(f"Error creating backup: {e}")
+        raise HTTPException(status_code=500, detail="Backup failed")
 
-        return JSONResponse(
-            {
-                "message": "Backup created successfully",
-                "filename": backup_file.name,
-                "size_mb": round(file_size / (1024 * 1024), 2),
-            }
-        )
-    except Exception as e:
-        logging.error(f"Error creating backup: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return JSONResponse(
+        {
+            "message": "Backup created successfully",
+            "filename": backup_file.name,
+            "size_mb": round(backup_file.stat().st_size / (1024 * 1024), 2),
+        }
+    )
 
 
 @router.get("/api/backups")
@@ -235,11 +260,7 @@ async def list_backups():
 @router.get("/api/backups/download/{filename}")
 async def download_backup(filename: str):
     """Download a backup file"""
-    backup_file = BACKUPS_DIR / filename
-
-    if not backup_file.exists() or not backup_file.name.startswith("backup_"):
-        raise HTTPException(status_code=404, detail="Backup file not found")
-
+    backup_file = backup_path(filename)
     return FileResponse(
         path=str(backup_file), filename=filename, media_type="application/gzip"
     )
@@ -248,34 +269,32 @@ async def download_backup(filename: str):
 @router.delete("/api/backups/{filename}")
 async def delete_backup(filename: str):
     """Delete a backup file"""
-    backup_file = BACKUPS_DIR / filename
-
-    if not backup_file.exists() or not backup_file.name.startswith("backup_"):
-        raise HTTPException(status_code=404, detail="Backup file not found")
-
+    backup_file = backup_path(filename)
     try:
         backup_file.unlink()
         return JSONResponse({"message": f"Backup {filename} deleted successfully"})
-    except Exception as e:
-        logging.error(f"Error deleting backup: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except OSError as e:
+        logging.error(f"Error deleting backup: {e}")
+        raise HTTPException(status_code=500, detail="Could not delete backup")
 
 
 @router.post("/api/backups/restore")
 async def restore_backup(request: RestoreRequest):
     """Restore database from a backup file"""
-    backup_file = BACKUPS_DIR / request.filename
-
-    if not backup_file.exists():
-        raise HTTPException(status_code=404, detail="Backup file not found")
-
+    backup_file = backup_path(request.filename)
     try:
-        run_pg_restore(backup_file)
-        return JSONResponse(
-            {"message": f"Database restored successfully from {request.filename}"}
-        )
+        await asyncio.to_thread(run_pg_restore, backup_file)
+        # The swap killed every pooled connection; an older backup also needs
+        # the current migrations.
+        pool = await database.init_db_pool()
+        await pool.expire_connections()
+        await database.init_db()
     except Exception as e:
-        raise e
+        logging.error(f"Restore failed: {e}")
+        raise HTTPException(status_code=500, detail="Restore failed, see server logs")
+    return JSONResponse(
+        {"message": f"Database restored successfully from {request.filename}"}
+    )
 
 
 # --- Export Endpoints ---
