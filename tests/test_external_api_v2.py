@@ -430,11 +430,7 @@ class ExternalApiV2Tests(unittest.TestCase):
             "description": "short",
             "content": "<p>Hello world body</p>",
         }
-        create = AsyncMock(
-            return_value=SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="  A summary.  "))]
-            )
-        )
+        complete = AsyncMock(return_value=SimpleNamespace(text="  A summary.  "))
 
         response = self._request(
             "post",
@@ -442,14 +438,7 @@ class ExternalApiV2Tests(unittest.TestCase):
             conn=conn,
             guard=self.user,
             extra_patches=[
-                patch(
-                    "backend.ai_summary._build_openai_client",
-                    new=lambda: SimpleNamespace(
-                        chat=SimpleNamespace(
-                            completions=SimpleNamespace(create=create)
-                        )
-                    ),
-                )
+                patch("backend.ai_client.complete", new=complete)
             ],
         )
 
@@ -462,7 +451,7 @@ class ExternalApiV2Tests(unittest.TestCase):
 
         fetch_sql = conn.fetchrow.call_args[0][0]
         self.assertIn("user_id = $1 AND id = $2", fetch_sql)
-        prompt = create.call_args.kwargs["messages"][1]["content"]
+        prompt = complete.call_args.args[1]
         self.assertIn("Hello world body", prompt)
         self.assertNotIn("<p>", prompt)
 
@@ -495,7 +484,7 @@ class ExternalApiV2Tests(unittest.TestCase):
             guard=self.user,
             extra_patches=[
                 patch(
-                    "backend.ai_summary._build_openai_client",
+                    "backend.ai_client.complete",
                     side_effect=RuntimeError("no api key"),
                 )
             ],

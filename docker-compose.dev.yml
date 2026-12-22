@@ -23,6 +23,7 @@ services:
     volumes:
       - .:/app
       - /app/frontend/node_modules
+      - /app/ai-service/node_modules
       - backup_data:/app/data/backups
       - reports_data:/app/reports
     restart: unless-stopped

@@ -10,6 +10,7 @@ reports/
 postgres_data/
 redis_data/
 frontend/node_modules/
+ai-service/node_modules/
 frontend/build/
 rss-gen/.venv/
 rss-gen/.venv312/
