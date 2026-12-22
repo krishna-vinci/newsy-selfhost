@@ -273,6 +273,8 @@ async def parse_and_store_rss_feed(
 
         # Parse feed
         feed = feedparser.parse(content)
+        if not feed.version and not feed.entries:
+            raise ValueError("The address did not return an RSS or Atom feed")
 
         conn = await database.get_db_connection()
         articles_added = 0

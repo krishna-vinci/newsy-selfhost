@@ -12,3 +12,7 @@ __pycache__/
 .venv/
 frontend/build/
 frontend/.svelte-kit/
+
+# Runtime data when run outside Docker
+/data/
+/reports/
