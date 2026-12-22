@@ -1196,7 +1196,7 @@
 					<!-- Header -->
 					<div class="mb-6 flex flex-col gap-3 md:mb-8 md:gap-4">
 						<div
-							class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between md:gap-4"
+							class="flex flex-col gap-3 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-4"
 						>
 							<div class="flex min-w-0 items-center gap-2">
 								<Sidebar.Trigger class="shrink-0" />
@@ -1214,7 +1214,7 @@
 								{/if}
 							</div>
 
-							<div class="flex w-full flex-wrap items-center gap-2 sm:gap-3 md:w-auto md:shrink-0">
+							<div class="flex w-full flex-wrap items-center gap-2 sm:gap-3 md:w-auto">
 								<!-- New Articles Indicator -->
 								{#if newArticlesCount > 0}
 									<Button
