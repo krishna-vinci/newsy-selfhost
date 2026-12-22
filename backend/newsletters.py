@@ -24,7 +24,7 @@ from fastapi import APIRouter, HTTPException, Request
 from lxml_html_clean import Cleaner
 from pydantic import BaseModel, Field
 
-from backend import ai_filter, auth, cache, database, feed_service, keyword_filter, secret_box, story_dedup
+from backend import auth, cache, database, feed_service, secret_box, story_dedup
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +268,9 @@ async def _store(conn, inbox: dict, mail: dict) -> bool:
 
     # Same post-insert steps as worker.py; none of them may lose the article.
     try:
+        # Imported here so that loading the router does not pull in the AI stack.
+        from backend import ai_filter, keyword_filter
+
         await story_dedup.assign_story_group(conn, user_id, article_id, mail["title"], mail["description"])
         await ai_filter.process_new_article(article_id, user_id, feed["category_id"], conn)
         await keyword_filter.process_article_filters(
