@@ -53,7 +53,6 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-import openai
 import asyncio
 from fastapi import FastAPI
 import time
@@ -505,16 +504,6 @@ async def parse_and_store_rss_feed(
 
             articles_added += 1
 
-            # Process with AI filter if enabled for this category (only for NEW articles)
-            try:
-                await ai_filter.process_new_article(
-                    article_id, user_id, category_id, conn
-                )
-            except Exception as e:
-                logging.warning(
-                    f"AI filter processing failed for article {article_id}: {e}"
-                )
-
             # Process with keyword/topic filters (auto-star and notify if matched)
             try:
                 await keyword_filter.process_article_filters(
@@ -533,6 +522,20 @@ async def parse_and_store_rss_feed(
             except Exception as e:
                 logging.warning(
                     f"Keyword filter processing failed for article {article_id}: {e}"
+                )
+
+            # AI filter runs after mute rules
+            try:
+                await ai_filter.process_new_article(
+                    article_id, user_id, category_id, conn
+                )
+                if article_id not in await ai_filter.notifiable(
+                    conn, user_id, category_id, [article_id]
+                ):
+                    continue
+            except Exception as e:
+                logging.warning(
+                    f"AI filter processing failed for article {article_id}: {e}"
                 )
 
             await notifications.deliver_notification(
@@ -596,6 +599,7 @@ async def parse_and_store_rss_feed_initial(
 
         conn = await get_db_connection()
         articles_added = 0
+        new_ids = []
 
         try:
             for entry in list(feed.entries)[:INITIAL_IMPORT_ENTRY_LIMIT]:
@@ -654,6 +658,7 @@ async def parse_and_store_rss_feed_initial(
                     )
                     continue
                 articles_added += 1
+                new_ids.append(article_id)
 
                 # Group syndicated copies of the same story before filters run.
                 try:
@@ -663,16 +668,6 @@ async def parse_and_store_rss_feed_initial(
                 except Exception as group_err:
                     logging.warning(
                         f"Story grouping skipped for article {article_id}: {group_err}"
-                    )
-
-                # Process with AI filter if enabled for this category (only for NEW articles)
-                try:
-                    await ai_filter.process_new_article(
-                        article_id, user_id, category_id, conn
-                    )
-                except Exception as e:
-                    logging.warning(
-                        f"AI filter processing failed for article {article_id}: {e}"
                     )
 
                 # Process with keyword/topic filters (auto-star and notify if matched)
@@ -699,6 +694,12 @@ async def parse_and_store_rss_feed_initial(
 
         finally:
             await database.release_db_connection(conn)
+
+        # Someone is waiting on the add-feed request: leftovers stay pending
+        try:
+            await ai_filter.process_new_articles(new_ids, user_id, category_id, seconds=20)
+        except Exception as e:
+            logging.warning(f"AI filter processing failed for feed {feed_id}: {e}")
 
         if new_last_update > threshold:
             await update_feed_last_update(rss_url, new_last_update)
@@ -814,6 +815,25 @@ async def fetch_all_feeds_db():
 #
 #     finally:
 #         await database.release_db_connection(conn)
+
+
+# Feed item columns/joins for the AI verdict (only categories with AI enabled)
+AI_COLUMNS = ", d.status AS ai_status, d.probability AS ai_probability, d.important AS ai_important, d.clickbait AS ai_clickbait"
+AI_JOINS = [
+    "LEFT JOIN categories aic ON aic.id = a.category_id AND aic.user_id = $1 AND aic.ai_enabled",
+    "LEFT JOIN article_ai_decisions d ON d.article_id = a.id AND d.category_id = aic.id AND d.user_id = $1",
+]
+
+
+def article_ai(row):
+    if row["ai_status"] is None:
+        return None
+    return {
+        "status": row["ai_status"],
+        "probability": row["ai_probability"],
+        "important": row["ai_important"],
+        "clickbait": row["ai_clickbait"],
+    }
 
 
 async def get_total_articles_count(
@@ -939,10 +959,11 @@ async def get_articles_for_category_db(
     conn = await get_db_connection()
 
     query = [
-        "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred",
+        "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred" + AI_COLUMNS,
         "FROM articles a",
         'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
         "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
+        *AI_JOINS,
     ]
     params = [user_id, category]
 
@@ -974,6 +995,8 @@ async def get_articles_for_category_db(
     articles = []
     for row in rows:
         article = {
+            "id": row["id"],
+            "ai": article_ai(row),
             "title": row["title"],
             "link": row["link"],
             "description": row["description"],
@@ -1012,10 +1035,11 @@ async def get_all_articles_paginated(
 
     try:
         query = [
-            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred",
+            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred" + AI_COLUMNS,
             "FROM articles a",
             'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
             "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
+            *AI_JOINS,
         ]
         params = [user_id]
 
@@ -1049,6 +1073,8 @@ async def get_all_articles_paginated(
         articles = []
         for row in rows:
             article = {
+                "id": row["id"],
+                "ai": article_ai(row),
                 "title": row["title"],
                 "link": row["link"],
                 "description": row["description"],
@@ -1081,11 +1107,12 @@ async def get_articles_by_ids_ordered(
     conn = await get_db_connection()
     try:
         rows = await conn.fetch(
-            """
-            SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred
+            f"""
+            SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.content, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred{AI_COLUMNS}
             FROM articles a
             JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true
             LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1
+            {' '.join(AI_JOINS)}
             WHERE a.user_id = $1 AND a.id = ANY($2)
             """,
             user_id,
@@ -1095,6 +1122,8 @@ async def get_articles_by_ids_ordered(
         for row in rows:
             article = {
                 "id": row["id"],
+                "id": row["id"],
+                "ai": article_ai(row),
                 "title": row["title"],
                 "link": row["link"],
                 "description": row["description"],
@@ -1310,6 +1339,15 @@ async def startup_event():
             coalesce=True,
             misfire_grace_time=60,
         )
+    scheduler.add_job(
+        ai_filter.run_pending,
+        "interval",
+        minutes=5,
+        id="ai_pending_retry",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(ai_filter.purge_answer_cache, "cron", hour=0, minute=30)
     scheduler.start()
 
     # First trending pass in the background so the strip has data after startup
@@ -1452,10 +1490,11 @@ async def search_articles_with_fuzzy(
                 pg_dsl = parse_rule_lenient(query)
 
         sql = [
-            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred",
+            "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred" + AI_COLUMNS,
             "FROM articles a",
             'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
             "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
+            *AI_JOINS,
             "WHERE a.user_id = $1",
         ]
         if pg_dsl:
@@ -1502,10 +1541,11 @@ async def search_articles_with_fuzzy(
                     residual_dsl = "!"  # unparseable residual: skip fuzzy entirely
             if loose_tokens and residual_dsl != "!":
                 fuzzy_sql = [
-                    "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred, paradedb.score(a.id) AS relevance",
+                    "SELECT a.id, a.title, a.link, a.description, a.thumbnail, a.published, a.published_datetime, a.category, a.source, a.story_group_id, COALESCE(uas.is_saved, false) AS starred, paradedb.score(a.id) AS relevance" + AI_COLUMNS,
                     "FROM articles a",
                     'JOIN feeds f ON a.feed_id = f.id AND f."isActive" = true',
                     "LEFT JOIN user_article_state uas ON uas.article_id = a.id AND uas.user_id = $1",
+                    *AI_JOINS,
                     "WHERE a.user_id = $1",
                 ]
                 fuzzy_params = [user_id]
@@ -1542,6 +1582,8 @@ async def search_articles_with_fuzzy(
 
         results = [
             {
+                "id": row["id"],
+                "ai": article_ai(row),
                 "title": row["title"],
                 "link": row["link"],
                 "description": row["description"],
@@ -2895,82 +2937,13 @@ async def delete_category(category_id: int, request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/category/{category_id}/ai-settings")
-async def get_category_ai_settings(category_id: int, request: Request):
-    """Get AI filter settings for a category."""
-    try:
-        user = require_request_user(request)
-        conn = await get_db_connection()
-        category = await conn.fetchrow(
-            "SELECT ai_prompt, ai_enabled FROM categories WHERE id = $1 AND user_id = $2",
-            category_id,
-            user["id"],
-        )
-        await database.release_db_connection(conn)
-
-        if not category:
-            raise HTTPException(status_code=404, detail="Category not found")
-
-        return JSONResponse(
-            content={
-                "ai_prompt": category["ai_prompt"],
-                "ai_enabled": category["ai_enabled"],
-            }
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logging.error(f"Error getting AI settings for category {category_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+_background_tasks: set = set()
 
 
-@app.put("/api/category/{category_id}/ai-settings")
-async def update_category_ai_settings(category_id: int, request: Request):
-    """Update AI filter settings for a category."""
-    try:
-        user = require_request_user(request)
-        body = await request.json()
-        ai_prompt = body.get("ai_prompt")
-        ai_enabled = body.get("ai_enabled", False)
-
-        conn = await get_db_connection()
-
-        # Get old prompt to check if it changed
-        old_category = await conn.fetchrow(
-            "SELECT ai_prompt, ai_enabled FROM categories WHERE id = $1 AND user_id = $2",
-            category_id,
-            user["id"],
-        )
-
-        if not old_category:
-            await database.release_db_connection(conn)
-            raise HTTPException(status_code=404, detail="Category not found")
-
-        # Update settings
-        await conn.execute(
-            "UPDATE categories SET ai_prompt = $1, ai_enabled = $2 WHERE id = $3 AND user_id = $4",
-            ai_prompt,
-            ai_enabled,
-            category_id,
-            user["id"],
-        )
-
-        await database.release_db_connection(conn)
-
-        # Note: We don't automatically reprocess old articles to save costs
-        # Users must manually click "Reprocess Articles" if they want to filter existing articles
-        return JSONResponse(
-            content={
-                "success": True,
-                "message": "AI filter settings updated. New articles will be filtered automatically.",
-            }
-        )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logging.error(f"Error updating AI settings for category {category_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+def _reprocess_done(task):
+    _background_tasks.discard(task)
+    if not task.cancelled() and task.exception():
+        logging.error("AI reprocess failed", exc_info=task.exception())
 
 
 @app.post("/api/category/{category_id}/reprocess-ai-filter")
@@ -2997,12 +2970,18 @@ async def reprocess_category_ai_filter(category_id: int, request: Request):
                 status_code=400, detail="AI filtering not enabled for this category"
             )
 
-        # Reprocess articles
-        stats = await ai_filter.reprocess_category_articles(
-            user["id"], category_id, conn
-        )
-
+        article_ids = await ai_filter.recent_article_ids(conn, user["id"], category_id)
         await database.release_db_connection(conn)
+
+        # Too slow to hold the request open for; keep a reference so it isn't collected
+        task = asyncio.create_task(
+            ai_filter.reprocess_category_articles(
+                user["id"], category_id, article_ids=article_ids
+            )
+        )
+        _background_tasks.add(task)
+        task.add_done_callback(_reprocess_done)
+        stats = {"total": len(article_ids), "matched": 0, "filtered": 0}
 
         return JSONResponse(content={"success": True, "stats": stats})
 

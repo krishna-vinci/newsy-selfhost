@@ -379,6 +379,7 @@ async def parse_and_store_rss_feed(
                 # Add to new articles list for batched notification
                 new_articles.append(
                     {
+                        "id": article_id,
                         "title": title,
                         "link": link,
                         "description": description,
@@ -387,16 +388,6 @@ async def parse_and_store_rss_feed(
                         "published_dt": pub_dt,
                     }
                 )
-
-                # Process with AI filter if enabled for this category
-                try:
-                    await ai_filter.process_new_article(
-                        article_id, user_id, category_id, conn
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"AI filter processing failed for article {article_id}: {e}"
-                    )
 
                 # Process with keyword/topic filters
                 try:
@@ -417,6 +408,26 @@ async def parse_and_store_rss_feed(
                     logger.warning(
                         f"Keyword filter processing failed for article {article_id}: {e}"
                     )
+
+            # AI filtering runs after the inserts (mute rules have already been
+            # applied) and uses its own connections.
+            await database.release_db_connection(conn)
+            conn = None
+            try:
+                await ai_filter.process_new_articles(
+                    [a["id"] for a in new_articles], user_id, category_id
+                )
+            except Exception as e:
+                logger.warning(f"AI filter processing failed for feed {feed_id}: {e}")
+
+            conn = await database.get_db_connection()
+            try:
+                wanted = await ai_filter.notifiable(
+                    conn, user_id, category_id, [a["id"] for a in new_articles]
+                )
+                new_articles = [a for a in new_articles if a["id"] in wanted]
+            except Exception as e:
+                logger.warning(f"Could not apply AI filter to notifications: {e}")
 
             # Send batched notifications after processing all articles
             if new_articles:
@@ -454,7 +465,8 @@ async def parse_and_store_rss_feed(
                 cache.invalidate_feeds_cache(user_id)
 
         finally:
-            await database.release_db_connection(conn)
+            if conn is not None:
+                await database.release_db_connection(conn)
 
         logger.info(
             f"Completed processing feed {source_name}: {articles_added} new articles"
