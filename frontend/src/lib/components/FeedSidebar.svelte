@@ -1968,18 +1968,18 @@
 	}}
 >
 	<Dialog.Content
-		class="h-[100dvh] max-h-[100dvh] w-[100vw] max-w-[100vw] overflow-hidden rounded-none p-0 sm:h-[90vh] sm:max-h-[90vh] sm:w-full sm:max-w-2xl sm:rounded-lg lg:max-w-4xl xl:max-w-5xl"
+		class="h-[100dvh] max-h-[100dvh] w-[100vw] max-w-[100vw] grid-cols-[minmax(0,1fr)] overflow-hidden rounded-none p-0 sm:h-[90vh] sm:max-h-[90vh] sm:w-full sm:max-w-2xl sm:rounded-lg lg:max-w-4xl xl:max-w-5xl"
 	>
-		<div class="flex h-full min-h-0 flex-col">
+		<div class="flex h-full min-h-0 min-w-0 flex-col">
 			<div class="border-b px-4 pt-4 pr-12 pb-3 sm:px-6 sm:pt-6 sm:pb-4">
 				<h3 class="text-lg font-semibold">Settings</h3>
 				<p class="mt-1 text-xs text-muted-foreground sm:text-sm">
 					Categories, alerts, and reading preferences in one place.
 				</p>
 			</div>
-			<Tabs.Root bind:value={activeTab} class="flex min-h-0 flex-1 flex-col">
+			<Tabs.Root bind:value={activeTab} class="flex min-h-0 min-w-0 flex-1 flex-col">
 			<Tabs.List
-				class="-mx-0 flex h-auto w-full snap-x snap-mandatory justify-start gap-2 overflow-x-auto rounded-none border-b bg-transparent px-4 py-3 sm:mx-6 sm:mt-4 sm:grid sm:grid-cols-6 sm:gap-0 sm:overflow-visible sm:rounded-lg sm:border-0 sm:bg-muted sm:p-[3px]"
+				class="-mx-0 flex h-auto w-full snap-x snap-mandatory justify-start gap-2 overflow-x-auto rounded-none border-b bg-transparent px-4 py-3 sm:mx-6 sm:mt-4 sm:grid sm:w-auto sm:grid-cols-6 sm:gap-0 sm:overflow-visible sm:rounded-lg sm:border-0 sm:bg-muted sm:p-[3px]"
 			>
 					<Tabs.Trigger
 						value="categories"
@@ -2623,17 +2623,17 @@
 								</div>
 
 								<div class="mt-4 grid gap-3 lg:grid-cols-2">
-									<div>
+									<div class="min-w-0">
 										<p class="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
 											Fetch articles
 										</p>
-										<pre class="overflow-x-auto rounded-md bg-muted p-3 text-xs">{`curl -H "Authorization: Bearer <token>" "${getExternalEndpointUrl(externalApiConfig.endpoints.articles)}?limit=25"`}</pre>
+										<pre class="max-w-full overflow-x-auto rounded-md bg-muted p-3 text-xs">{`curl -H "Authorization: Bearer <token>" "${getExternalEndpointUrl(externalApiConfig.endpoints.articles)}?limit=25"`}</pre>
 									</div>
-									<div>
+									<div class="min-w-0">
 										<p class="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
 											Open SSE stream
 										</p>
-										<pre class="overflow-x-auto rounded-md bg-muted p-3 text-xs">{`curl -N -H "Authorization: Bearer <token>" "${getExternalEndpointUrl(externalApiConfig.endpoints.stream)}"`}</pre>
+										<pre class="max-w-full overflow-x-auto rounded-md bg-muted p-3 text-xs">{`curl -N -H "Authorization: Bearer <token>" "${getExternalEndpointUrl(externalApiConfig.endpoints.stream)}"`}</pre>
 									</div>
 								</div>
 							</div>

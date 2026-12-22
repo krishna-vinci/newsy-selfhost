@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { Loader2 } from '@lucide/svelte';
 	import Button from '$lib/components/ui/button/index.svelte';
@@ -29,6 +29,11 @@
 	let saving = $state(false);
 	let running = $state(false);
 
+	let nextRun = $state<string | null>(null);
+	let pollTimer: ReturnType<typeof setTimeout> | undefined;
+	let destroyed = false;
+	const busy = $derived(running || runs.some((run) => run.status === 'running'));
+
 	const pad = (value: number) => String(value).padStart(2, '0');
 
 	function apply(data: any) {
@@ -38,15 +43,22 @@
 			retention_count: data.retention_count ?? 7,
 			destination: data.destination ?? 'local'
 		};
+		nextRun = data.next_run_at ?? null;
 		time = `${pad(data.hour ?? 3)}:${pad(data.minute ?? 0)}`;
 		if (data.destinations_available?.length) destinations = data.destinations_available;
 	}
 
 	async function loadRuns() {
+		clearTimeout(pollTimer);
 		runsError = '';
 		try {
 			const data = await api('/api/backups/runs');
+			const wasRunning = runs.some((run) => run.status === 'running');
 			runs = Array.isArray(data) ? data : (data?.runs ?? []);
+			const stillRunning = runs.some((run) => run.status === 'running');
+			// Backups run in the background, so poll until none is running.
+			if (stillRunning && !destroyed) pollTimer = setTimeout(loadRuns, 3000);
+			else if (wasRunning) onran();
 		} catch (error) {
 			runsError = errorText(error);
 		}
@@ -81,10 +93,9 @@
 	async function runNow() {
 		running = true;
 		try {
-			const result = await api('/api/backups/schedule/run', 'POST');
-			if (result?.status === 'failed') toast.error(result.error ?? 'Backup failed');
-			else toast.success('Backup started');
-			onran();
+			// 202 when started; 409 (thrown, with the server's message) if one is already running.
+			await api('/api/backups/schedule/run', 'POST');
+			toast.success('Backup started. It runs in the background.');
 		} catch (error) {
 			toast.error(errorText(error));
 		} finally {
@@ -94,6 +105,10 @@
 	}
 
 	onMount(load);
+	onDestroy(() => {
+		destroyed = true;
+		clearTimeout(pollTimer);
+	});
 </script>
 
 <section class="space-y-3 border-t pt-4">
@@ -144,11 +159,14 @@
 			/>
 			<div class="flex flex-wrap gap-2">
 				<Button type="submit" size="sm" disabled={saving}>{saving ? 'Saving…' : 'Save schedule'}</Button>
-				<Button size="sm" variant="outline" disabled={running || saving} onclick={runNow}>
-					{#if running}<Loader2 class="h-4 w-4 animate-spin" />{/if}
+				<Button size="sm" variant="outline" disabled={busy || saving} onclick={runNow}>
+					{#if busy}<Loader2 class="h-4 w-4 animate-spin" />{/if}
 					Run now
 				</Button>
 			</div>
+			{#if form.enabled && nextRun}
+				<p class="text-xs text-muted-foreground">Next run: {formatTime(nextRun)}</p>
+			{/if}
 		</form>
 	{/if}
 
