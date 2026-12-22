@@ -3208,7 +3208,7 @@ async def _saved_search_unread_count(
         return sum(
             1
             for r in rows
-            if compiled.regex_fn(f"{r['title'] or ''} {r['description'] or ''}")
+            if compiled.regex_fn(r["title"] or "", r["description"] or "")
         )
     except Exception:
         logging.exception("Saved search badge count failed")

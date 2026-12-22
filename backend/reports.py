@@ -212,7 +212,10 @@ _ARTICLE_SELECT = """
     LEFT JOIN article_ai_decisions d
            ON d.article_id = a.id AND d.category_id = a.category_id
     WHERE a.user_id = $1
-      AND a.published_datetime > $2 AND a.published_datetime <= $3
+      AND COALESCE(a.ingested_at, a.published_datetime) > $2
+      AND COALESCE(a.ingested_at, a.published_datetime) <= $3
+      -- A newly added feed brings its back catalogue; leave that out.
+      AND COALESCE(a.published_datetime, a.ingested_at) > $2::timestamptz - INTERVAL '2 days'
       AND NOT COALESCE(c.ai_enabled AND (d.status = 'reject'
               OR (d.status = 'pending' AND c.ai_fail_mode = 'hold')), false)
 """
@@ -262,7 +265,7 @@ def schedule_category_ids(schedule) -> List[int]:
 async def build_report(
     user_id: int, schedule, start: datetime, end: datetime
 ) -> Dict[str, Any]:
-    """Markdown for one schedule (row or dict) over start < published <= end."""
+    """Markdown for one schedule (row or dict) over start < ingested <= end."""
     pg_search = await pg_search_available()
     conn = await get_db_connection()
     try:
@@ -325,9 +328,14 @@ async def build_report(
         len(seen),
         tz,
     )
+    briefing = None
     if schedule["ai_briefing"] and seen:
         articles = [row for _, primaries in grouped for _, row in primaries]
-        lines += await _briefing(user_id, articles[:40])
+        briefing = await _briefing(user_id, articles[:40])
+        if briefing:
+            lines += ["## Briefing", "", briefing, "", "---", ""]
+        else:
+            lines += ["*AI briefing unavailable for this report.*", ""]
 
     idx = 0
     for heading, primaries in grouped:
@@ -341,6 +349,7 @@ async def build_report(
     return {
         "markdown": "\n".join(lines),
         "article_count": len(seen),
+        "briefing": briefing,
         "label": label,
         "timezone": tz,
     }
@@ -352,7 +361,7 @@ def _plain(text: Optional[str], limit: int) -> str:
     return " ".join(text.replace("<", " ").replace(">", " ").split())[:limit]
 
 
-async def _briefing(user_id: int, articles: list) -> List[str]:
+async def _briefing(user_id: int, articles: list) -> Optional[str]:
     stories = "\n".join(
         f"- {_plain(a['title'], 200)}: {_plain(a['description'], 200)}" for a in articles
     )
@@ -367,10 +376,10 @@ async def _briefing(user_id: int, articles: list) -> List[str]:
             user_id=user_id,
             feature="briefing",
         )
-        return ["## Briefing", "", result.text.strip(), "", "---", ""]
+        return result.text.strip()
     except Exception as exc:
         logging.warning("Report briefing failed for user %s: %s", user_id, type(exc).__name__)
-        return ["*AI briefing unavailable for this report.*", ""]
+        return None
 
 
 # --- API Endpoints ---

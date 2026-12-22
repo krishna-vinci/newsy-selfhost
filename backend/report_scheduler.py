@@ -222,6 +222,8 @@ async def execute(run, now: Optional[datetime] = None) -> None:
 async def _deliver(schedule, report) -> None:
     title = f"Report ready: {schedule['name'] or report['label']}"
     body = f"{report['article_count']} articles"
+    if report["briefing"]:
+        body = f"{report['briefing']}\n\n{body}"
     link = notifications.build_app_link("/reports")
     for wanted, send in (
         (schedule["deliver_telegram"], notifications.send_telegram_notification),

@@ -75,11 +75,12 @@ async def add_schedule(env, **fields):
     return created["id"]
 
 
-async def add_article(env, title, published, group=None):
+async def add_article(env, title, published, group=None, ingested=None):
     return await env.db.fetchval(
         "INSERT INTO articles (user_id, category_id, feed_id, title, link, published_datetime, "
-        "story_group_id, source) VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$4) RETURNING id",
+        "story_group_id, source, ingested_at) VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$4,$8) RETURNING id",
         env.user_id, env.category_id, env.feed_id, title, f"https://e.com/{title}", published, group,
+        ingested or published,
     )
 
 
@@ -258,3 +259,17 @@ async def test_old_body_and_manual_run_leave_schedule_alone(env):
         sid, reports.ScheduleIn(category="Tech", enabled=False), request(env.user_id)
     )
     assert json.loads(toggled.body)["schedule_hour"] == 6
+
+
+@pytest.mark.asyncio
+async def test_article_fetched_after_a_report_lands_in_the_next_one(env):
+    now = datetime.now(UTC)
+    sid = await add_schedule(env)
+    schedule = await env.db.fetchrow("SELECT * FROM report_schedules WHERE id=$1", sid)
+    await add_article(env, "late", now - timedelta(minutes=5), ingested=now + timedelta(minutes=5))
+    await add_article(env, "back-catalogue", now - timedelta(days=90), ingested=now + timedelta(minutes=5))
+
+    before = await reports.build_report(env.user_id, schedule, now - timedelta(days=1), now)
+    after = await reports.build_report(env.user_id, schedule, now, now + timedelta(days=1))
+    assert before["article_count"] == 0
+    assert after["article_count"] == 1 and "late" in after["markdown"]

@@ -2085,13 +2085,6 @@ async def list_external_report_schedules(request: Request) -> JSONResponse:
         await database.release_db_connection(conn)
 
 
-async def _reload_report_schedules() -> None:
-    from backend import reports
-
-    if reports._scheduler:
-        await reports.load_and_schedule_reports(reports._scheduler)
-
-
 @router.post("/reports/schedules")
 async def create_external_report_schedule(
     request: Request, payload: ExternalReportSchedulePayload
@@ -2138,8 +2131,6 @@ async def create_external_report_schedule(
         )
     finally:
         await database.release_db_connection(conn)
-
-    await _reload_report_schedules()
 
     return JSONResponse(
         {
@@ -2198,8 +2189,6 @@ async def update_external_report_schedule(
     finally:
         await database.release_db_connection(conn)
 
-    await _reload_report_schedules()
-
     return JSONResponse(
         {"message": "Schedule updated successfully", "id": schedule_id}
     )
@@ -2222,7 +2211,5 @@ async def delete_external_report_schedule(
 
     if result == "DELETE 0":
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Schedule not found")
-
-    await _reload_report_schedules()
 
     return JSONResponse({"success": True, "deleted": schedule_id})
