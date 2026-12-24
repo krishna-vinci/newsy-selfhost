@@ -165,7 +165,7 @@ async def test_finished_login_is_saved_and_not_returned(seeded, service):
 
 
 @pytest.mark.asyncio
-async def test_provider_endpoints(seeded, db, service, monkeypatch):
+async def test_provider_endpoints(real_modules, seeded, db, service, monkeypatch):
     from backend import ai_api
 
     user_id = seeded["user_id"]
