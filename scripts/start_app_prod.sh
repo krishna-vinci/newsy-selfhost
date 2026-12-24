@@ -23,13 +23,16 @@ BACKEND_PID=$!
 uvicorn app:app --app-dir /app/rss-gen --host 0.0.0.0 --port 3460 &
 DISCOVERY_PID=$!
 
+node /app/ai-service/server.js &
+AI_PID=$!
+
 (
 	cd /app/frontend
 	PORT=3456 node build
 ) &
 FRONTEND_PID=$!
 
-wait -n "$REDIS_PID" "$BACKEND_PID" "$DISCOVERY_PID" "$FRONTEND_PID"
+wait -n "$REDIS_PID" "$BACKEND_PID" "$DISCOVERY_PID" "$FRONTEND_PID" "$AI_PID"
 STATUS=$?
 echo "One of the app processes exited with status $STATUS"
 jobs -p | xargs -r kill 2>/dev/null || true

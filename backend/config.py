@@ -1,4 +1,5 @@
 # config.py
+import logging
 import os
 from dotenv import load_dotenv
 
@@ -53,14 +54,22 @@ class Config:
     YOUR_SITE_NAME = os.getenv("YOUR_SITE_NAME", "Newsy")
     OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
-    # OpenAI-Compatible API Settings for AI Content Filtering
-    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-    OPENAI_BASE_URL = os.getenv(
-        "OPENAI_BASE_URL", "https://api.openai.com/v1"
-    )  # Default to OpenAI
-    OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-    OPENAI_MAX_TOKENS = int(os.getenv("OPENAI_MAX_TOKENS", "100"))
-    OPENAI_TEMPERATURE = float(os.getenv("OPENAI_TEMPERATURE", "0.3"))
+    # AI (OpenCode Go, through the local ai-service)
+    OPENCODE_API_KEY = os.getenv("OPENCODE_API_KEY")
+    if OPENCODE_API_KEY in ("", "your-opencode-api-key-here"):
+        OPENCODE_API_KEY = None
+    AI_SERVICE_URL = os.getenv("AI_SERVICE_URL", "http://127.0.0.1:3470").rstrip("/")
+    AI_CLASSIFIER_MODEL = os.getenv("AI_CLASSIFIER_MODEL", "jev-1.16")
+    AI_CHAT_MODEL = os.getenv("AI_CHAT_MODEL", "deepseek-v4.1-flash")
+    AI_DAILY_TOKEN_BUDGET = int(os.getenv("AI_DAILY_TOKEN_BUDGET", "200000"))
+    if not OPENCODE_API_KEY and os.getenv("OPENAI_API_KEY") not in (
+        None,
+        "",
+        "your-api-key-here",
+    ):
+        logging.getLogger(__name__).warning(
+            "OPENAI_API_KEY is no longer used; set OPENCODE_API_KEY to enable AI features"
+        )
 
     # CORS Settings
     CORS_ORIGINS = os.getenv(

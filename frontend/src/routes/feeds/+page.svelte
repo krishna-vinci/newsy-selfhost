@@ -20,7 +20,9 @@
 		ChevronUp,
 		ChevronDown,
 		HelpCircle,
-		Bell
+		Bell,
+		Layers,
+		TrendingUp
 	} from '@lucide/svelte';
 	import { toast } from 'svelte-sonner';
 	import { copyToClipboard } from '$lib/utils/clipboard.ts';
@@ -33,7 +35,15 @@
 	import * as Sidebar from '$lib/components/ui/sidebar/index.js';
 	import FeedSidebar from '$lib/components/FeedSidebar.svelte';
 	import KeyboardShortcutsDialog from '$lib/components/KeyboardShortcutsDialog.svelte';
-	import YoutubeEmbed from '$lib/components/YoutubeEmbed.svelte';
+	import AiBadge from '$lib/components/article/AiBadge.svelte';
+	import AiStatusBanner from '$lib/components/article/AiStatusBanner.svelte';
+	import UnsureList from '$lib/components/article/UnsureList.svelte';
+	import TagsAndNote from '$lib/components/article/TagsAndNote.svelte';
+	import TagBrowser from '$lib/components/article/TagBrowser.svelte';
+	import ArticleContent from '$lib/components/article/ArticleContent.svelte';
+	import FeedHealthLink from '$lib/components/article/FeedHealthLink.svelte';
+	import { isNewsletter, loadAiCategories, type AiInfo } from '$lib/components/article/ai.ts';
+	import { removeOffline, saveOffline } from '$lib/components/article/offline.ts';
 	import { settings } from '$lib/stores/settings.ts';
 
 	let { data }: { data: PageData } = $props();
@@ -65,6 +75,8 @@
 
 	type ViewMode = 'card' | 'headline' | 'column';
 	type FeedItem = {
+		id?: number;
+		ai?: AiInfo | null;
 		title: string;
 		link: string;
 		description: string;
@@ -74,7 +86,9 @@
 		source: string;
 		starred: boolean;
 		category: string;
+		story_group_id?: string | null;
 		is_read?: boolean;
+		reasons?: string[];
 	};
 	type Category = {
 		category: string;
@@ -101,6 +115,9 @@
 	let hideReadArticles = $state<boolean>(false);
 	let readStatuses = $state<Record<string, boolean>>({});
 	let viewType = $state<'standard' | 'ai'>('standard');
+	let sortMode = $state<'latest' | 'for_you'>('latest');
+	let fuzzyUsed = $state<boolean>(false);
+	let fuzzyOnly = $state<boolean>(false);
 
 	// Pagination state
 	let allArticles = $state<FeedItem[]>([]);
@@ -256,10 +273,81 @@
 			: baseFilteredArticles
 	);
 
+	// Collapse syndicated copies into one story card. The first occurrence in
+	// list order is the primary; later members attach to it as "+N more".
+	type StoryItem = FeedItem & { storyMembers?: FeedItem[] };
+	let expandedStories = $state(new Set<string>());
+	const groupedArticles = $derived.by((): StoryItem[] => {
+		const items: StoryItem[] = [];
+		const groupIndex = new Map<string, number>();
+		for (const article of filteredArticles) {
+			const groupId = article.story_group_id;
+			if (groupId) {
+				const existingAt = groupIndex.get(groupId);
+				if (existingAt !== undefined) {
+					const primary = items[existingAt];
+					primary.storyMembers = primary.storyMembers || [];
+					primary.storyMembers.push(article);
+					continue;
+				}
+				groupIndex.set(groupId, items.length);
+			}
+			items.push({ ...article });
+		}
+		return items;
+	});
+
+	function toggleStoryGroup(groupId: string) {
+		const next = new Set(expandedStories);
+		if (next.has(groupId)) {
+			next.delete(groupId);
+		} else {
+			next.add(groupId);
+		}
+		expandedStories = next;
+	}
+
 	// Total search result count (only relevant when searching)
 	const searchResultCount = $derived(
 		isSearchMode ? searchResults.flatMap((cat) => cat.feed_items).length : 0
 	);
+
+	// AI filtering: category name → id, for categories that use it
+	let aiCategories = $state<Record<string, number>>({});
+	const hasAi = $derived(Object.keys(aiCategories).length > 0);
+	onMount(async () => {
+		aiCategories = await loadAiCategories();
+	});
+
+	function applyFeedback(articleId: number, status: AiInfo['status']) {
+		if (viewType === 'ai' && status !== 'match') {
+			allArticles = allArticles.filter((a) => a.id !== articleId);
+			return;
+		}
+		const article = allArticles.find((a) => a.id === articleId);
+		if (article?.ai) article.ai.status = status;
+	}
+
+	// Open an article from the unsure or tag lists, which carry fewer fields
+	function openListedArticle(item: {
+		id?: number;
+		article_id?: number;
+		title: string;
+		link: string;
+		source: string;
+		published_datetime?: string;
+	}) {
+		openArticleModal({
+			description: '',
+			thumbnail: '',
+			published: '',
+			published_datetime: '',
+			starred: false,
+			category: '',
+			...item,
+			id: item.id ?? item.article_id
+		});
+	}
 
 	// Functions
 	async function loadArticleContent(url: string) {
@@ -284,8 +372,8 @@
 		selectedArticle = article;
 		modalOpen = true;
 		loadArticleContent(article.link);
-		// Mark as read when viewing
-		markAsRead([article.link]);
+		// Mark as read when viewing — a genuine open, recorded for For-you ranking
+		markAsRead([article.link], true);
 	}
 
 	function handleCategorySelect(category: string) {
@@ -298,6 +386,7 @@
 	}
 
 	async function handleConfigChanged() {
+		aiCategories = await loadAiCategories();
 		await invalidateAll();
 	}
 
@@ -335,6 +424,35 @@
 		await loadInitialArticles();
 	}
 
+	function applyTrendingTerm(term: string) {
+		searchQuery = term;
+		performSearch(term);
+	}
+
+	// ---- Trending strip ----
+	type TrendingItem = {
+		category: string;
+		term: string;
+		article_count: number;
+		source_count: number;
+	};
+	let trendingItems = $state<TrendingItem[]>([]);
+
+	async function loadTrending() {
+		try {
+			const categoryParam =
+				selectedCategory !== 'all'
+					? `?category=${encodeURIComponent(selectedCategory)}`
+					: '';
+			const response = await fetch(`/api/trending${categoryParam}`);
+			if (!response.ok) return;
+			const payload = await response.json();
+			trendingItems = payload.items || [];
+		} catch {
+			// strip is optional — silently skip on failure
+		}
+	}
+
 	async function toggleStarredView() {
 		isStarredViewActive = !isStarredViewActive;
 		await loadInitialArticles();
@@ -349,6 +467,18 @@
 		await loadInitialArticles();
 	}
 
+	async function toggleSortMode(mode: 'latest' | 'for_you') {
+		if (sortMode === mode) return;
+		sortMode = mode;
+		await loadInitialArticles();
+	}
+
+	function handleSavedSearchSelect(queryText: string) {
+		// Saved searches are launchers: fill the search box and run it.
+		searchQuery = queryText;
+		performSearch(queryText);
+	}
+
 	async function loadInitialArticles() {
 		// Reset pagination state
 		currentOffset = 0;
@@ -361,10 +491,14 @@
 		const searchParam = searchQuery.trim() ? `&q=${encodeURIComponent(searchQuery)}` : '';
 		const starredParam = isStarredViewActive ? '&starred_only=true' : '';
 		const viewParam = `&view=${viewType}`;
+		const sortParam =
+			sortMode === 'for_you' && !searchQuery.trim() && !isStarredViewActive
+				? '&sort=for_you'
+				: '';
 
 		try {
 			const response = await fetch(
-				`/api/feeds?limit=${INITIAL_LOAD}&offset=0${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}`
+				`/api/feeds?limit=${INITIAL_LOAD}&offset=0${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}${sortParam}`
 			);
 			if (!response.ok) throw new Error('Failed to fetch feeds');
 
@@ -376,6 +510,8 @@
 				totalArticles = data.total;
 				hasMore = data.has_more;
 				currentOffset = INITIAL_LOAD;
+				fuzzyUsed = data.fuzzy_used === true;
+				fuzzyOnly = data.fuzzy_only === true;
 				console.log('[LazyLoad] Initial load:', {
 					loaded: data.articles.length,
 					total: data.total,
@@ -414,10 +550,14 @@
 		const searchParam = searchQuery.trim() ? `&q=${encodeURIComponent(searchQuery)}` : '';
 		const starredParam = isStarredViewActive ? '&starred_only=true' : '';
 		const viewParam = `&view=${viewType}`;
+		const sortParam =
+			sortMode === 'for_you' && !searchQuery.trim() && !isStarredViewActive
+				? '&sort=for_you'
+				: '';
 
 		try {
 			const response = await fetch(
-				`/api/feeds?limit=${LOAD_MORE_SIZE}&offset=${currentOffset}${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}`
+				`/api/feeds?limit=${LOAD_MORE_SIZE}&offset=${currentOffset}${categoryParam}${feedParam}${searchParam}${starredParam}${viewParam}${sortParam}`
 			);
 			if (!response.ok) throw new Error('Failed to fetch more articles');
 
@@ -498,6 +638,8 @@
 			}
 
 			toast.success(article.starred ? 'Article starred!' : 'Article unstarred');
+			if (article.starred) saveOffline(article);
+			else removeOffline(article.link);
 
 			// Mark as read when starring
 			await markAsRead([article.link]);
@@ -539,7 +681,7 @@
 		}
 	}
 
-	async function markAsRead(links: string[]) {
+	async function markAsRead(links: string[], opened = false) {
 		if (links.length === 0) return;
 
 		try {
@@ -553,7 +695,7 @@
 			const response = await fetch('/api/articles/mark-as-read', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ links })
+				body: JSON.stringify({ links, opened })
 			});
 
 			if (!response.ok) {
@@ -663,7 +805,9 @@
 				// Open current article in new tab
 				event.preventDefault();
 				if (viewMode === 'column' && filteredArticles[selectedColumnIndex]) {
-					window.open(filteredArticles[selectedColumnIndex].link, '_blank', 'noopener,noreferrer');
+					const current = filteredArticles[selectedColumnIndex];
+					if (isNewsletter(current.link)) openArticleModal(current);
+					else window.open(current.link, '_blank', 'noopener,noreferrer');
 				}
 				break;
 
@@ -1002,6 +1146,9 @@
 		lastCheckTimestamp = new Date().toISOString();
 		console.log('[Updates] Polling started. Initial timestamp:', lastCheckTimestamp);
 
+		// Trending strip
+		loadTrending();
+
 		// Poll every 30 seconds
 		updateCheckInterval = setInterval(() => {
 			console.log('[Updates] Polling interval triggered');
@@ -1031,6 +1178,7 @@
 			onCategorySelect={handleCategorySelect}
 			onFeedSelect={handleFeedSelect}
 			onconfigchanged={handleConfigChanged}
+			onSavedSearchSelect={handleSavedSearchSelect}
 		/>
 
 		<!-- Main Content -->
@@ -1041,10 +1189,14 @@
 				onscroll={handleFeedScroll}
 			>
 				<div class="px-4 py-4 sm:px-6 sm:py-6 md:px-8 md:py-8">
+					{#if hasAi}
+						<AiStatusBanner />
+					{/if}
+
 					<!-- Header -->
 					<div class="mb-6 flex flex-col gap-3 md:mb-8 md:gap-4">
 						<div
-							class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between md:gap-4"
+							class="flex flex-col gap-3 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-4"
 						>
 							<div class="flex min-w-0 items-center gap-2">
 								<Sidebar.Trigger class="shrink-0" />
@@ -1062,7 +1214,7 @@
 								{/if}
 							</div>
 
-							<div class="flex w-full flex-wrap items-center gap-2 sm:gap-3 md:w-auto md:shrink-0">
+							<div class="flex w-full flex-wrap items-center gap-2 sm:gap-3 md:w-auto">
 								<!-- New Articles Indicator -->
 								{#if newArticlesCount > 0}
 									<Button
@@ -1116,6 +1268,32 @@
 									</Button>
 								{/if}
 
+								<!-- Sort: Latest | For you -->
+								<div
+									class="flex items-center gap-0.5 rounded-lg border p-0.5 {isStarredViewActive
+										? 'opacity-50'
+										: ''}"
+								>
+									<Button
+										variant={sortMode === 'latest' ? 'secondary' : 'ghost'}
+										size="sm"
+										class="h-7 px-2.5 text-xs"
+										onclick={() => toggleSortMode('latest')}
+									>
+										Latest
+									</Button>
+									<Button
+										variant={sortMode === 'for_you' ? 'secondary' : 'ghost'}
+										size="sm"
+										class="h-7 px-2.5 text-xs"
+										disabled={isStarredViewActive}
+										title="Personalized ranking from your reads, saves and trending topics"
+										onclick={() => toggleSortMode('for_you')}
+									>
+										For you
+									</Button>
+								</div>
+
 								<!-- Starred View Toggle -->
 								<Button
 									variant={isStarredViewActive ? 'default' : 'outline'}
@@ -1163,6 +1341,15 @@
 									{/if}
 								</div>
 
+								{#if hasAi}
+									<UnsureList
+										onRead={openListedArticle}
+										onChanged={() => loadInitialArticles()}
+									/>
+								{/if}
+								<TagBrowser onRead={openListedArticle} />
+								<FeedHealthLink />
+
 								<!-- View Mode Toggle -->
 								<div class="ml-auto flex gap-2 sm:ml-0">
 									<Button
@@ -1195,6 +1382,42 @@
 						<Separator />
 					</div>
 
+					<!-- Fuzzy match notice -->
+					{#if isSearchMode && fuzzyUsed}
+						<div
+							class="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm {fuzzyOnly
+								? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+								: 'border-border bg-muted/30 text-muted-foreground'}"
+						>
+							<Sparkles class="size-4 shrink-0" />
+							{#if fuzzyOnly}
+								<span>No exact matches — showing close matches for "{searchQuery}"</span>
+							{:else}
+								<span>Including close matches for "{searchQuery}"</span>
+							{/if}
+						</div>
+					{/if}
+
+					<!-- Trending strip -->
+					{#if trendingItems.length > 0 && !isSearchMode && !isStarredViewActive}
+						<div class="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2">
+							<span class="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+								<TrendingUp class="size-3.5" /> Trending
+							</span>
+							{#each trendingItems as item (item.term + item.category)}
+								<button
+									type="button"
+									class="group flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 text-xs transition-colors hover:border-primary/40 hover:bg-accent"
+									title={`${item.article_count} articles in the last 6h across ${item.source_count} sources`}
+									onclick={() => applyTrendingTerm(item.term)}
+								>
+									<span class="font-medium">{item.term}</span>
+									<span class="text-muted-foreground">{item.article_count}</span>
+								</button>
+							{/each}
+						</div>
+					{/if}
+
 					<!-- Content -->
 					{#if filteredArticles.length === 0}
 						<div class="flex flex-col items-center justify-center py-16 text-center">
@@ -1225,7 +1448,7 @@
 						<div
 							class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5"
 						>
-							{#each filteredArticles as article}
+							{#each groupedArticles as article}
 								<Card
 									class="group flex flex-col overflow-hidden p-4 transition-all hover:shadow-lg sm:p-6 {article.is_read
 										? 'opacity-60'
@@ -1289,6 +1512,25 @@
 													>
 												</div>
 												<h3 class="mt-2 line-clamp-2 text-lg leading-tight">{article.title}</h3>
+												{#if article.ai && article.id}
+													<AiBadge
+														ai={article.ai}
+														articleId={article.id}
+														categoryId={aiCategories[article.category]}
+														onFeedback={(status) => applyFeedback(article.id!, status)}
+													/>
+												{/if}
+												{#if sortMode === 'for_you' && article.reasons?.length}
+													<div class="mt-1.5 flex flex-wrap gap-1.5">
+														{#each article.reasons.slice(0, 2) as reason (reason)}
+															<span
+																class="rounded-full border border-primary/25 bg-primary/5 px-2 py-0.5 text-[10px] font-medium text-primary"
+															>
+																{reason}
+															</span>
+														{/each}
+													</div>
+												{/if}
 												{#if article.description}
 													<p class="mt-1 line-clamp-3 text-sm text-muted-foreground">
 														{article.description}
@@ -1321,17 +1563,53 @@
 												>
 													<Eye class="size-4" />
 												</Button>
-												<Button
-													variant="outline"
-													size="icon-sm"
-													href={article.link}
-													target="_blank"
-													rel="noopener noreferrer"
-													title="Open in new tab"
-												>
-													<ExternalLink class="size-4" />
-												</Button>
+												{#if !isNewsletter(article.link)}
+													<Button
+														variant="outline"
+														size="icon-sm"
+														href={article.link}
+														target="_blank"
+														rel="noopener noreferrer"
+														title="Open in new tab"
+													>
+														<ExternalLink class="size-4" />
+													</Button>
+												{/if}
 											</div>
+											{#if article.storyMembers?.length}
+												<div class="mt-1 border-t pt-3">
+													<button
+														type="button"
+														class="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+														onclick={() => toggleStoryGroup(article.story_group_id!)}
+													>
+														<Layers class="size-3.5" />
+														{expandedStories.has(article.story_group_id!)
+															? 'Hide other sources'
+															: `+${article.storyMembers.length} more source${article.storyMembers.length > 1 ? 's' : ''}`}
+													</button>
+													{#if expandedStories.has(article.story_group_id!)}
+														<div class="mt-2 space-y-1.5">
+															{#each article.storyMembers as member}
+																<svelte:element
+																	this={isNewsletter(member.link) ? 'button' : 'a'}
+																	href={isNewsletter(member.link) ? undefined : member.link}
+																	type={isNewsletter(member.link) ? 'button' : undefined}
+																	role={isNewsletter(member.link) ? 'button' : 'link'}
+																	target="_blank"
+																	rel="noopener noreferrer"
+																	onclick={isNewsletter(member.link)
+																		? () => openArticleModal(member)
+																		: undefined}
+																	class="block w-full truncate text-left text-xs text-muted-foreground hover:text-foreground"
+																>
+																	<span class="font-medium">{member.source}</span> — {member.title}
+																</svelte:element>
+															{/each}
+														</div>
+													{/if}
+												</div>
+											{/if}
 										</div>
 									</div>
 								</Card>
@@ -1363,7 +1641,7 @@
 						<!-- Headline View -->
 						<div class="mx-auto">
 							<ul class="grid grid-cols-1 gap-4 md:grid-cols-2">
-								{#each filteredArticles as article}
+								{#each groupedArticles as article}
 									<li
 										class="group flex items-center gap-4 rounded-lg border p-4 transition-all hover:bg-muted {article.is_read
 											? 'opacity-60'
@@ -1376,6 +1654,14 @@
 												<span>&bull;</span>
 												<span>{formatPublishedDate(article.published_datetime, timezone)}</span>
 											</div>
+											{#if article.ai && article.id}
+												<AiBadge
+													ai={article.ai}
+													articleId={article.id}
+													categoryId={aiCategories[article.category]}
+													onFeedback={(status) => applyFeedback(article.id!, status)}
+												/>
+											{/if}
 										</div>
 										<div class="flex shrink-0 flex-wrap gap-2">
 											<Button
@@ -1403,16 +1689,18 @@
 											>
 												<Eye class="size-4" />
 											</Button>
-											<Button
-												variant="ghost"
-												size="icon-sm"
-												href={article.link}
-												target="_blank"
-												rel="noopener noreferrer"
-												title="Open in new tab"
-											>
-												<ExternalLink class="size-4" />
-											</Button>
+											{#if !isNewsletter(article.link)}
+												<Button
+													variant="ghost"
+													size="icon-sm"
+													href={article.link}
+													target="_blank"
+													rel="noopener noreferrer"
+													title="Open in new tab"
+												>
+													<ExternalLink class="size-4" />
+												</Button>
+											{/if}
 										</div>
 									</li>
 								{/each}
@@ -1445,7 +1733,7 @@
 						<div class="flex flex-col gap-6 lg:grid lg:grid-cols-2">
 							<!-- Article List -->
 							<div class="flex flex-col gap-2">
-								{#each filteredArticles as article, index}
+								{#each groupedArticles as article, index}
 									<Card
 										id={`article-column-${index}`}
 										class="group cursor-pointer transition-all {selectedColumnIndex === index
@@ -1506,6 +1794,14 @@
 													>
 												</div>
 												<h3 class="line-clamp-2 text-base leading-snug">{article.title}</h3>
+												{#if article.ai && article.id}
+													<AiBadge
+														ai={article.ai}
+														articleId={article.id}
+														categoryId={aiCategories[article.category]}
+														onFeedback={(status) => applyFeedback(article.id!, status)}
+													/>
+												{/if}
 											</div>
 											<Button
 												variant="ghost"
@@ -1594,32 +1890,44 @@
 													>
 														<Sparkles class="size-4" />
 													</Button>
-													<Button
-														variant="outline"
-														size="icon-sm"
-														onclick={() =>
-															copyToClipboard(
-																filteredArticles[selectedColumnIndex].link,
-																'Link copied to clipboard!'
-															)}
-														title="Copy link"
-													>
-														<Copy class="size-4" />
-													</Button>
-													<Button
-														variant="outline"
-														size="icon-sm"
-														href={filteredArticles[selectedColumnIndex].link}
-														target="_blank"
-														rel="noopener noreferrer"
-														title="Open in new tab"
-													>
-														<ExternalLink class="size-4" />
-													</Button>
+													{#if !isNewsletter(filteredArticles[selectedColumnIndex].link)}
+														<Button
+															variant="outline"
+															size="icon-sm"
+															onclick={() =>
+																copyToClipboard(
+																	filteredArticles[selectedColumnIndex].link,
+																	'Link copied to clipboard!'
+																)}
+															title="Copy link"
+														>
+															<Copy class="size-4" />
+														</Button>
+													{/if}
+													{#if !isNewsletter(filteredArticles[selectedColumnIndex].link)}
+														<Button
+															variant="outline"
+															size="icon-sm"
+															href={filteredArticles[selectedColumnIndex].link}
+															target="_blank"
+															rel="noopener noreferrer"
+															title="Open in new tab"
+														>
+															<ExternalLink class="size-4" />
+														</Button>
+													{/if}
 												</div>
 											</div>
 											<Separator />
-											<YoutubeEmbed htmlContent={articleContent} />
+											<ArticleContent
+												link={filteredArticles[selectedColumnIndex].link}
+												content={articleContent}
+											/>
+											{#if filteredArticles[selectedColumnIndex].id}
+												{#key filteredArticles[selectedColumnIndex].id}
+													<TagsAndNote articleId={filteredArticles[selectedColumnIndex].id!} />
+												{/key}
+											{/if}
 										</div>
 									{/if}
 								</Card>
@@ -1667,7 +1975,11 @@
 
 <!-- Article Modal -->
 {#if selectedArticle}
-	<Dialog bind:open={modalOpen} title={selectedArticle.title}>
+	<Dialog
+		bind:open={modalOpen}
+		title={selectedArticle.title}
+		class="max-h-[95vh] overflow-y-auto"
+	>
 		<div class="flex flex-col gap-4">
 			<div class="flex flex-col gap-3 sm:flex-row sm:items-center">
 				<Badge variant="secondary">{selectedArticle.source}</Badge>
@@ -1675,26 +1987,30 @@
 					>{formatPublishedDate(selectedArticle.published_datetime, timezone)}</span
 				>
 				<div class="flex items-center gap-2 sm:ml-auto">
-					<Button
-						variant="outline"
-						size="icon-sm"
-						onclick={() => copyToClipboard(selectedArticle!.link, 'Link copied to clipboard!')}
-						aria-label="Copy link"
-						title="Copy link"
-					>
-						<Copy class="size-4" />
-					</Button>
-					<Button
-						variant="outline"
-						size="icon-sm"
-						href={selectedArticle.link}
-						target="_blank"
-						rel="noopener noreferrer"
-						aria-label="Open in new tab"
-						title="Open in new tab"
-					>
-						<ExternalLink class="size-4" />
-					</Button>
+					{#if !isNewsletter(selectedArticle.link)}
+						<Button
+							variant="outline"
+							size="icon-sm"
+							onclick={() => copyToClipboard(selectedArticle!.link, 'Link copied to clipboard!')}
+							aria-label="Copy link"
+							title="Copy link"
+						>
+							<Copy class="size-4" />
+						</Button>
+					{/if}
+					{#if !isNewsletter(selectedArticle.link)}
+						<Button
+							variant="outline"
+							size="icon-sm"
+							href={selectedArticle.link}
+							target="_blank"
+							rel="noopener noreferrer"
+							aria-label="Open in new tab"
+							title="Open in new tab"
+						>
+							<ExternalLink class="size-4" />
+						</Button>
+					{/if}
 				</div>
 			</div>
 			{#if isLoadingContent}
@@ -1703,8 +2019,13 @@
 				</div>
 			{:else}
 				<div class="max-h-[60vh] overflow-auto sm:max-h-[70vh]">
-					<YoutubeEmbed htmlContent={articleContent} />
+					<ArticleContent link={selectedArticle.link} content={articleContent} />
 				</div>
+			{/if}
+			{#if selectedArticle.id}
+				{#key selectedArticle.id}
+					<TagsAndNote articleId={selectedArticle.id} />
+				{/key}
 			{/if}
 		</div>
 	</Dialog>
@@ -1786,17 +2107,19 @@
 						<FileText class="mr-2 h-4 w-4" />
 						Read Full Article
 					</Button>
-					<Button
-						variant="outline"
-						size="sm"
-						href={summaryArticle.link}
-						target="_blank"
-						rel="noopener noreferrer"
-						class="w-full sm:w-auto"
-					>
-						<ExternalLink class="mr-2 h-4 w-4" />
-						Open Original
-					</Button>
+					{#if !isNewsletter(summaryArticle.link)}
+						<Button
+							variant="outline"
+							size="sm"
+							href={summaryArticle.link}
+							target="_blank"
+							rel="noopener noreferrer"
+							class="w-full sm:w-auto"
+						>
+							<ExternalLink class="mr-2 h-4 w-4" />
+							Open Original
+						</Button>
+					{/if}
 				</div>
 			{/if}
 		</div>

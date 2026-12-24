@@ -19,6 +19,9 @@ import asyncio
 
 from backend.config import Config
 from backend import database, ai_filter, keyword_filter, cache, notifications
+from backend.notification_templates import compose_batch_alert
+from backend import story_dedup
+from backend.story_dedup import canonicalize_url
 from backend.feed_ingestion import POLL_ENTRY_SCAN_LIMIT, get_entry_timestamp
 from backend.youtube_embed import convert_links_to_embeds
 
@@ -270,6 +273,8 @@ async def parse_and_store_rss_feed(
 
         # Parse feed
         feed = feedparser.parse(content)
+        if not feed.version and not feed.entries:
+            raise ValueError("The address did not return an RSS or Atom feed")
 
         conn = await database.get_db_connection()
         articles_added = 0
@@ -285,7 +290,7 @@ async def parse_and_store_rss_feed(
 
             for entry in list(feed.entries)[:POLL_ENTRY_SCAN_LIMIT]:
                 title = getattr(entry, "title", "Untitled")
-                link = getattr(entry, "link", "#")
+                link = canonicalize_url(getattr(entry, "link", "#"))
                 description = getattr(entry, "summary", "No description available.")
 
                 # Extract thumbnail
@@ -364,25 +369,27 @@ async def parse_and_store_rss_feed(
                 articles_added += 1
                 logger.info(f"Added article: {title}")
 
+                # Group syndicated copies of the same story before any
+                # filter/notification processing runs.
+                try:
+                    await story_dedup.assign_story_group(
+                        conn, user_id, article_id, title, description
+                    )
+                except Exception as e:
+                    logger.warning(f"Story grouping skipped for article {article_id}: {e}")
+
                 # Add to new articles list for batched notification
                 new_articles.append(
                     {
+                        "id": article_id,
                         "title": title,
                         "link": link,
                         "description": description,
                         "thumbnail": thumbnail_url,
+                        "published": published_formatted,
+                        "published_dt": pub_dt,
                     }
                 )
-
-                # Process with AI filter if enabled for this category
-                try:
-                    await ai_filter.process_new_article(
-                        article_id, user_id, category_id, conn
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"AI filter processing failed for article {article_id}: {e}"
-                    )
 
                 # Process with keyword/topic filters
                 try:
@@ -397,28 +404,55 @@ async def parse_and_store_rss_feed(
                         category_id,
                         source_name,
                         conn,
+                        feed_id=feed_id,
                     )
                 except Exception as e:
                     logger.warning(
                         f"Keyword filter processing failed for article {article_id}: {e}"
                     )
 
+            # AI filtering runs after the inserts (mute rules have already been
+            # applied) and uses its own connections.
+            await database.release_db_connection(conn)
+            conn = None
+            try:
+                await ai_filter.process_new_articles(
+                    [a["id"] for a in new_articles], user_id, category_id
+                )
+            except Exception as e:
+                logger.warning(f"AI filter processing failed for feed {feed_id}: {e}")
+
+            conn = await database.get_db_connection()
+            try:
+                wanted = await ai_filter.notifiable(
+                    conn, user_id, category_id, [a["id"] for a in new_articles]
+                )
+                new_articles = [a for a in new_articles if a["id"] in wanted]
+            except Exception as e:
+                logger.warning(f"Could not apply AI filter to notifications: {e}")
+
             # Send batched notifications after processing all articles
             if new_articles:
                 try:
-                    # Send single consolidated notification
-                    batch_title = f"{source_name}: {len(new_articles)} new article{'s' if len(new_articles) > 1 else ''}"
-                    batch_description = f"Latest: {new_articles[0]['title']}"
+                    # Single consolidated notification per feed poll
                     batch_link = f"/feeds?category={quote(category)}"
+                    composed = compose_batch_alert(
+                        source_name, new_articles, batch_link
+                    )
 
                     await notifications.deliver_notification(
                         user_id,
                         category_id,
-                        batch_title,
-                        batch_description,
+                        composed["title"],
+                        composed["body"],
                         batch_link,
                         kind="article_batch",
                         push_tag=f"batch-{feed_id}",
+                        push_body=composed["push_body"],
+                        articles=composed["telegram"]["articles"],
+                        published_label=composed["telegram"]["published_label"],
+                        thumbnail_url=composed["telegram"]["thumbnail_url"],
+                        button_text=composed["telegram"]["button_text"],
                     )
                     logger.info(
                         f"Sent batched notification for {len(new_articles)} articles from {source_name}"
@@ -433,7 +467,8 @@ async def parse_and_store_rss_feed(
                 cache.invalidate_feeds_cache(user_id)
 
         finally:
-            await database.release_db_connection(conn)
+            if conn is not None:
+                await database.release_db_connection(conn)
 
         logger.info(
             f"Completed processing feed {source_name}: {articles_added} new articles"

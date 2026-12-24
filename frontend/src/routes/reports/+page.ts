@@ -1,28 +1,31 @@
 import type { PageLoad } from './$types.js';
 
 export const load: PageLoad = async ({ fetch }) => {
-	try {
-		const [schedulesRes, filesRes, categoriesRes] = await Promise.all([
-			fetch('/api/reports/schedules'),
-			fetch('/api/reports/files'),
-			fetch('/api/categories')
-		]);
+	const get = async <T>(url: string, fallback: T) => {
+		try {
+			const response = await fetch(url);
+			return response.ok ? await response.json() : fallback;
+		} catch (error) {
+			console.error(`Error loading ${url}:`, error);
+			return fallback;
+		}
+	};
 
-		const schedules = schedulesRes.ok ? await schedulesRes.json() : [];
-		const files = filesRes.ok ? await filesRes.json() : [];
-		const categories = categoriesRes.ok ? await categoriesRes.json() : [];
+	const [schedules, files, categories, runs, saved, zone] = await Promise.all([
+		get('/api/reports/schedules', []),
+		get('/api/reports/files', []),
+		get('/api/categories', []),
+		get('/api/reports/runs', []),
+		get('/api/saved-searches', { saved_searches: [] }),
+		get('/api/reports/timezone', { timezone: 'UTC' })
+	]);
 
-		return {
-			schedules,
-			files,
-			categories
-		};
-	} catch (error) {
-		console.error('Error loading reports data:', error);
-		return {
-			schedules: [],
-			files: [],
-			categories: []
-		};
-	}
+	return {
+		schedules,
+		files,
+		categories,
+		runs,
+		searches: saved.saved_searches,
+		timezone: zone.timezone as string
+	};
 };

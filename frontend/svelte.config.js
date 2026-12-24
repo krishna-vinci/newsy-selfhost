@@ -7,6 +7,8 @@ const config = {
 	// for more information about preprocessors
 	preprocess: vitePreprocess(),
 	kit: {
+		// hooks.server.ts does the origin check instead, so reader apps can sync
+		csrf: { trustedOrigins: ['*'] },
 		// Using Node adapter for Docker deployment
 		adapter: adapter({
 			out: 'build',

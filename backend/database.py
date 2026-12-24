@@ -10,6 +10,7 @@ import pytz
 import asyncpg
 
 from backend.config import Config
+from backend.migrations import run_migrations
 
 # Indian Standard Time
 IST = pytz.timezone("Asia/Kolkata")
@@ -70,7 +71,7 @@ async def init_db():
     """
     Initialize all database tables with complete schemas.
     For Docker deployments, all columns are included in CREATE TABLE statements.
-    No separate ALTER TABLE migrations needed.
+    Later schema changes live in backend/migrations/.
     """
     conn = await get_db_connection()
 
@@ -377,7 +378,7 @@ async def init_db():
                 id SERIAL PRIMARY KEY,
                 name TEXT NOT NULL,
                 category_id INTEGER REFERENCES categories(id) ON DELETE CASCADE,
-                filter_type TEXT NOT NULL CHECK (filter_type IN ('keyword', 'topic')),
+                filter_type TEXT NOT NULL CHECK (filter_type IN ('keyword', 'topic', 'mute')),
                 filter_value TEXT NOT NULL,
                 auto_star BOOLEAN DEFAULT true,
                 auto_notify BOOLEAN DEFAULT true,
@@ -525,12 +526,21 @@ async def init_db():
             "ALTER TABLE user_article_state ADD COLUMN IF NOT EXISTS article_id INTEGER REFERENCES articles(id) ON DELETE CASCADE",
             "ALTER TABLE user_article_state ADD COLUMN IF NOT EXISTS is_saved BOOLEAN NOT NULL DEFAULT false",
             "ALTER TABLE user_article_state ADD COLUMN IF NOT EXISTS saved_at TIMESTAMPTZ",
+            # Set only on a genuine article open (card click); bulk mark-read never touches it.
+            # Feeds the For-you ranking's click signal.
+            "ALTER TABLE user_article_state ADD COLUMN IF NOT EXISTS opened_at TIMESTAMPTZ",
+            # Keep-only (inverse mute) mode on mute-type filters.
+            "ALTER TABLE article_filters ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'mute'",
+            # Per-filter feed scoping: NULL = all feeds, otherwise the single feed it applies to.
+            "ALTER TABLE article_filters ADD COLUMN IF NOT EXISTS feed_id INTEGER REFERENCES feeds(id) ON DELETE CASCADE",
+            # Opt-in write operations (star, mark-read) on the dedicated external API.
+            "ALTER TABLE user_external_api_settings ADD COLUMN IF NOT EXISTS write_enabled boolean NOT NULL DEFAULT false",
         ]
         for statement in migration_statements:
             try:
                 await conn.execute(statement)
             except Exception as e:
-                logger.debug(
+                logger.warning(
                     f"Ownership migration statement failed or already applied: {statement} | {e}"
                 )
 
@@ -555,6 +565,22 @@ async def init_db():
             """
             CREATE INDEX IF NOT EXISTS idx_user_notifications_user_id
             ON user_notifications (user_id, sent_at DESC)
+            """
+        )
+
+        # Named rule queries ("saved searches") — same grammar as filters,
+        # run on demand over history instead of at ingest time.
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS saved_searches (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name VARCHAR(100) NOT NULL,
+                query_text TEXT NOT NULL,
+                query_dsl TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (user_id, name)
+            )
             """
         )
 
@@ -602,7 +628,6 @@ async def init_db():
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_user_name_lower ON categories (user_id, LOWER(name)) WHERE user_id IS NOT NULL",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_feeds_user_url ON feeds (user_id, url) WHERE user_id IS NOT NULL",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_user_link ON articles (user_id, link) WHERE user_id IS NOT NULL",
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_report_schedules_user_category_type ON report_schedules (user_id, category_id, schedule_type) WHERE user_id IS NOT NULL AND category_id IS NOT NULL",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_article_state_user_article_id ON user_article_state (user_id, article_id) WHERE article_id IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_categories_user_id ON categories (user_id)",
             "CREATE INDEX IF NOT EXISTS idx_feeds_user_id ON feeds (user_id)",
@@ -618,9 +643,127 @@ async def init_db():
             try:
                 await conn.execute(statement)
             except Exception as e:
-                logger.debug(
+                logger.warning(
                     f"Ownership index creation failed or already applied: {statement} | {e}"
                 )
+
+        # ===== Search + filter intelligence migrations (ParadeDB pg_search) =====
+        # All best-effort and idempotent: a deployment still running vanilla
+        # Postgres boots fine — rule/mute filters fall back to substring
+        # matching and search falls back to ILIKE (see pg_search_available).
+        try:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_search")
+        except Exception as e:
+            logger.warning(
+                "Could not install pg_search/pg_trgm extensions (advanced filtering "
+                f"and ranked search are disabled): {e}"
+            )
+
+        try:
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS articles_search_bm25 ON articles USING bm25
+                (id, title, description, source, category) WITH (key_field='id')
+                """
+            )
+            logger.info("pg_search bm25 index ready on articles")
+        except Exception as e:
+            logger.warning(
+                "Could not create articles bm25 index (is shared_preload_libraries="
+                f"'pg_search' set? See README): {e}"
+            )
+
+        for trgm_statement in [
+            "CREATE INDEX IF NOT EXISTS idx_articles_title_trgm ON articles USING gin (title gin_trgm_ops)",
+            "CREATE INDEX IF NOT EXISTS idx_articles_description_trgm ON articles USING gin (description gin_trgm_ops)",
+        ]:
+            try:
+                await conn.execute(trgm_statement)
+            except Exception as e:
+                logger.warning(f"Trigram index creation skipped: {e}")
+
+        try:
+            # Allow the 'mute' filter type on databases created before it existed.
+            await conn.execute(
+                "ALTER TABLE article_filters DROP CONSTRAINT IF EXISTS article_filters_filter_type_check"
+            )
+            await conn.execute(
+                "ALTER TABLE article_filters ADD CONSTRAINT article_filters_filter_type_check "
+                "CHECK (filter_type IN ('keyword', 'topic', 'mute'))"
+            )
+            # Prepared pg_search query text for keyword/mute filters.
+            await conn.execute(
+                "ALTER TABLE article_filters ADD COLUMN IF NOT EXISTS query_dsl TEXT"
+            )
+        except Exception as e:
+            logger.warning(f"article_filters migration failed: {e}")
+
+        try:
+            await conn.execute(
+                "ALTER TABLE articles ADD COLUMN IF NOT EXISTS story_group_id UUID"
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_articles_story_group
+                ON articles (user_id, story_group_id, published_datetime DESC)
+                """
+            )
+        except Exception as e:
+            logger.warning(f"articles.story_group_id migration failed: {e}")
+
+        # Backfill prepared queries for existing keyword filters (lenient
+        # fallback keeps legacy values working even when they do not parse).
+        try:
+            from backend.filter_rules import compile_rule, parse_rule_lenient
+
+            rows = await conn.fetch(
+                """
+                SELECT id, filter_value FROM article_filters
+                WHERE filter_type = 'keyword' AND (query_dsl IS NULL OR query_dsl = '')
+                """
+            )
+            for row in rows:
+                try:
+                    compiled = compile_rule(row["filter_value"])
+                    dsl = compiled.dsl
+                except Exception:
+                    dsl = parse_rule_lenient(row["filter_value"])
+                if dsl:
+                    await conn.execute(
+                        "UPDATE article_filters SET query_dsl = $1 WHERE id = $2",
+                        dsl,
+                        row["id"],
+                    )
+            if rows:
+                logger.info(f"Prepared pg_search queries for {len(rows)} keyword filters")
+        except Exception as e:
+            logger.warning(f"Keyword filter query backfill failed: {e}")
+
+        # Trending topics cache, refreshed by the hourly compute job.
+        try:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS trending_topics (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL DEFAULT '',
+                    term TEXT NOT NULL,
+                    article_count INTEGER NOT NULL,
+                    source_count INTEGER NOT NULL,
+                    computed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_trending_topics_user_category
+                ON trending_topics (user_id, category, article_count DESC)
+                """
+            )
+        except Exception as e:
+            logger.warning(f"trending_topics migration failed: {e}")
+
 
         # Initialize default timezone setting if not exists
         timezone_exists = await conn.fetchval(
@@ -637,6 +780,10 @@ async def init_db():
         # Backfill legacy global content to a single owner user if needed.
         await migrate_legacy_user_owned_data(conn)
 
+        # Everything above is the frozen baseline. New schema changes go in
+        # backend/migrations/, which stops startup when a step fails.
+        await run_migrations(conn)
+
         logger.info("Database initialization completed successfully")
 
     except Exception as e:
@@ -644,6 +791,39 @@ async def init_db():
         raise
     finally:
         await release_db_connection(conn)
+
+
+_pg_search_enabled: bool | None = None
+
+
+async def pg_search_available() -> bool:
+    """
+    True when the pg_search extension is installed. Deployments still on
+    vanilla Postgres get substring fallbacks instead of crashing — adopt
+    the paradedb image (see README) to enable rule/mute filters and ranked
+    search.
+    """
+    global _pg_search_enabled
+    if _pg_search_enabled is None:
+        try:
+            conn = await get_db_connection()
+            try:
+                _pg_search_enabled = bool(
+                    await conn.fetchval(
+                        "SELECT 1 FROM pg_extension WHERE extname = 'pg_search'"
+                    )
+                )
+            finally:
+                await release_db_connection(conn)
+        except Exception:
+            _pg_search_enabled = False
+        if not _pg_search_enabled:
+            logger.warning(
+                "pg_search is not installed — falling back to basic substring "
+                "filtering and ILIKE search. Use the paradedb image in "
+                "docker-compose to enable advanced filtering."
+            )
+    return _pg_search_enabled
 
 
 async def populate_default_feeds_for_user(conn, user_id: int):

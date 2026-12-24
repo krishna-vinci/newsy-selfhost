@@ -1,4 +1,5 @@
 <script lang="ts">
+	import DOMPurify from 'dompurify';
 	import Youtube from 'svelte-youtube-embed';
 
 	interface Props {
@@ -25,7 +26,7 @@
 		const ids: string[] = [];
 		placeholders.forEach((placeholder, index) => {
 			const videoId = placeholder.getAttribute('data-youtube-id');
-			if (videoId) {
+			if (videoId && /^[\w-]{1,20}$/.test(videoId)) {
 				ids.push(videoId);
 				// Replace placeholder with a marker
 				const marker = doc.createElement('div');
@@ -36,7 +37,11 @@
 		});
 
 		videoIds = ids;
-		processedContent = doc.body.innerHTML;
+		// Article HTML comes from third-party sites
+		processedContent = DOMPurify.sanitize(doc.body.innerHTML, {
+			FORBID_TAGS: ['style', 'form'],
+			FORBID_ATTR: ['style']
+		});
 	});
 </script>
 

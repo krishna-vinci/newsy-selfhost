@@ -30,7 +30,7 @@
 			icon: Server,
 			title: 'Configuration',
 			items: [
-				'AI filtering: Set OPENAI_BASE_URL and OPENAI_API_KEY in .env (works with OpenAI-compatible APIs)',
+				'AI filtering: Connect a provider in Settings → AI Filters → AI account, then turn it on per category',
 				'Telegram alerts: Configure TELEGRAM_BOT_TOKEN and complete setup from the Notifications settings UI',
 				'Push notifications: Enabled automatically via the browser — requires HTTPS in production',
 				'External API: Generate a personal API token from Settings → API to use REST and SSE endpoints',
@@ -52,7 +52,7 @@
 			title: 'Troubleshooting',
 			items: [
 				'Feeds not updating? Check the scheduler logs with docker compose logs go-scheduler',
-				'AI scoring not working? Verify your OPENAI_BASE_URL is reachable from the app container',
+				'AI scoring not working? Check your AI provider and the daily token budget in Settings',
 				'Push notifications not arriving? Ensure your browser has notification permissions and the app is served over HTTPS',
 				'Content extraction failing? Some sites block automated extraction — this is expected'
 			]

@@ -39,6 +39,8 @@ FROM app-base AS production
 WORKDIR /app
 COPY . .
 RUN chmod +x /app/scripts/start_app_prod.sh /app/scripts/start_app_dev.sh
+WORKDIR /app/ai-service
+RUN npm ci --omit=dev
 WORKDIR /app/frontend
 RUN npm install --omit=dev
 COPY --from=frontend-builder /app/frontend/build ./build
@@ -50,6 +52,8 @@ FROM app-base AS development
 WORKDIR /app
 COPY . .
 RUN chmod +x /app/scripts/start_app_prod.sh /app/scripts/start_app_dev.sh
+WORKDIR /app/ai-service
+RUN npm ci
 WORKDIR /app/frontend
 RUN npm install
 WORKDIR /app

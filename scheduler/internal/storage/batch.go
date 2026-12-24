@@ -49,8 +49,10 @@ func (b *BatchBuilder) WithLimitPerHost(limit int) *BatchBuilder {
 	return b
 }
 
-// FetchJobs retrieves a batch of jobs based on the conditions set in the builder
-func (b *BatchBuilder) FetchJobs() (model.JobList, error) {
+// Only web feeds are polled; e.g. newsletter:// feeds are filled by the backend.
+const pollableURL = "url ~* '^https?://'"
+
+func (b *BatchBuilder) buildQuery() string {
 	query := `
 		SELECT 
 			id, 
@@ -65,15 +67,20 @@ func (b *BatchBuilder) FetchJobs() (model.JobList, error) {
 		FROM feeds
 	`
 
-	if len(b.conditions) > 0 {
-		query += " WHERE " + strings.Join(b.conditions, " AND ")
-	}
+	query += " WHERE " + strings.Join(append([]string{pollableURL}, b.conditions...), " AND ")
 
 	query += " ORDER BY next_check_at ASC"
 
 	if b.batchSize > 0 {
 		query += " LIMIT " + strconv.Itoa(b.batchSize)
 	}
+
+	return query
+}
+
+// FetchJobs retrieves a batch of jobs based on the conditions set in the builder
+func (b *BatchBuilder) FetchJobs() (model.JobList, error) {
+	query := b.buildQuery()
 
 	rows, err := b.db.Query(query, b.args...)
 	if err != nil {

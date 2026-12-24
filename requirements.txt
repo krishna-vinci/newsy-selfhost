@@ -16,7 +16,8 @@ lxml[html_clean]
 jinja2
 python-multipart
 python-telegram-bot
-openai
+cryptography
+boto3
 nest_asyncio
 markdown-it-py
 rapidfuzz

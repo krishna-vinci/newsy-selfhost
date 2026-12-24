@@ -4,7 +4,7 @@
 
 **Default Docker layout:** 3 containers — `newsy-app`, `go-scheduler`, and `newsy_db`
 
-**Core libraries:** OpenAI SDK, RapidFuzz, feedparser, readability-lxml
+**Core libraries:** pi-ai, RapidFuzz, feedparser, readability-lxml
 
 Newsy is a self-hosted news app for people who follow many sources and want a clean, reliable way to stay updated. It brings feeds, categories, saved reading, reports, and notifications into one place, backed by a lightweight Go scheduler designed to handle large feed sets efficiently.
 
@@ -18,6 +18,17 @@ Newsy now includes a dedicated external API for other applications, plus live SS
 - Trigger on-demand full-content extraction for selected articles
 
 See [docs/external-api.md](docs/external-api.md) for usage, response shapes, and integration examples.
+
+## New: MCP Server
+
+Newsy ships an MCP (Model Context Protocol) server — a lightweight Go binary — so AI clients (ZCode, Claude Desktop, …) can read and manage your feeds conversationally.
+
+- **stdio** for local clients, or **streamable-http** for remote ones (~15 MB container / ~20 MB RAM)
+- **41 tools in 3 layers**: essential reads → personal intelligence (trending, "For you" with reasons, AI summaries, star/mark-read) → management (discovery, feed/category/filter/report management, bounded bulk add/categorise/pause with dry-run previews)
+- Layered opt-in: expose only what you want with `NEWSY_MCP_LAYERS=1` for strictly read-only use
+- Same trust model as the external API: personal `nsy_` tokens, per-account scoping, opt-in write toggle
+
+See [docs/mcp.md](docs/mcp.md) for setup, client configuration snippets, and the full tool catalog.
 
 ## New: Feed Discovery
 
@@ -49,11 +60,16 @@ Newsy gives you a practical workflow in one system. You add sources once, organi
 - **Built-in reader for articles and videos**: read full content and watch embedded videos inside Newsy.
 - **Progressive Web App**: install Newsy for a more app-like reading experience on desktop and mobile.
 - **Efficient feed polling at scale**: the Go scheduler is built to handle large feed sets with low resource usage.
-- **AI filtering and summaries**: use OpenAI-compatible APIs to reduce noise.
+- **AI filtering and summaries**: opt in per category to reduce noise.
 - **Keyboard shortcuts**: navigate faster across feeds and reading views.
-- **Scheduled Markdown reports**: generate starred, daily, and weekly reports.
+- **Scheduled Markdown reports**: daily and weekly reports over several categories and saved searches, with an optional AI briefing and Telegram or push delivery.
 - **Browser push and Telegram alerts**: control notifications at category level.
-- **Backup and OPML support**: backup/restore plus import/export for portability.
+- **Backup and OPML support**: backup/restore, scheduled off-site backups, and import/export.
+- **Feed health**: see which feeds are failing, stale or paused, and retry them.
+- **Tags and notes**: organise articles you want to come back to.
+- **Offline reading**: saved articles stay readable without a connection.
+- **Newsletters**: read email newsletters from an IMAP inbox as feeds.
+- **Reader app sync**: a Google Reader compatible API for mobile and desktop readers.
 
 ## Screenshots
 
@@ -130,7 +146,7 @@ FEED_DISCOVERY_HOST_PORT=3460
 WEB_PUSH_VAPID_PUBLIC_KEY=replace-me-if-using-push
 WEB_PUSH_VAPID_PRIVATE_KEY=replace-me-if-using-push
 WEB_PUSH_SUBJECT=mailto:you@example.com
-OPENAI_API_KEY=replace-me-if-using-ai
+OPENCODE_API_KEY=replace-me-if-using-ai
 TELEGRAM_BOT_TOKEN=replace-me-if-using-telegram
 ```
 
@@ -139,7 +155,7 @@ Notes:
 - `PUBLIC_URL` should match the URL users will actually open.
 - `FEED_DISCOVERY_API_BASE_URL` already points to the bundled feed discovery service running inside the main app container.
 - `FEED_DISCOVERY_HOST_PORT` controls the optional host port for opening the discovery service directly.
-- AI features are optional, but require an OpenAI-compatible API.
+- AI features are optional, but need an AI provider (see [AI setup](#ai-setup)).
 - Telegram notifications are optional, but require a bot token.
 - On first run, create the initial admin account through the bootstrap flow.
 
@@ -154,6 +170,85 @@ Open:
 ```text
 http://localhost:3456
 ```
+
+### Upgrading
+
+Read [docs/upgrading.md](docs/upgrading.md) before upgrading. Database migrations run automatically on startup.
+
+### Upgrading from an older release (Postgres image change)
+
+Newsy now uses the `paradedb/paradedb` Postgres image for advanced
+filtering (rule/mute filters), same-story deduplication, and BM25-ranked
+search. If your deployment was created with the older `postgres:alpine`
+image:
+
+```bash
+docker compose pull newsy_db
+docker compose up -d --build
+```
+
+Your existing data volume is compatible — the database container is
+recreated in place and all migrations apply automatically on startup.
+
+If you stay on vanilla Postgres, the app still runs with reduced
+behavior: keyword filters fall back to simple substring matching and
+search falls back to `ILIKE`. A warning in the app logs tells you when
+this is the case.
+
+## AI setup
+
+Each user connects providers in **Settings → AI Filters → AI account**. To share one [OpenCode Go](https://opencode.ai) key with every user, set it in `.env`:
+
+```env
+OPENCODE_API_KEY=...
+```
+
+| Provider | Sign in with a plan | API key | Can filter articles |
+| --- | --- | --- | --- |
+| OpenCode Go, OpenCode Zen, Typesafe, Vercel AI Gateway | | Yes | Yes |
+| OpenRouter | Yes | Yes | Yes |
+| GitHub Copilot | Yes | | If the plan includes a decision model |
+| OpenAI | ChatGPT | Yes | With an API key only |
+| xAI | Yes | Yes | |
+| Anthropic, Google, DeepSeek, Mistral, Groq | | Yes | |
+
+- Filtering and writing each have their own provider and model. By default `jev-1.16` filters and `deepseek-v4.1-flash` writes summaries and briefings, both through OpenCode Go.
+- OpenAI and OpenRouter sign-ins end on a `127.0.0.1` or `localhost` address that does not load. Copy that address into Newsy to finish.
+- Keys and sign-ins are encrypted with `AUTH_SECRET_KEY`. If you change it, connect the providers again.
+- Filtering and topic filters run only in categories where AI is enabled. Users can let topic filters run everywhere in **AI account**. Summaries run when you ask for them, briefings only for report schedules that enable them.
+- `AI_DAILY_TOKEN_BUDGET` caps each user's daily filtering tokens.
+- `OPENAI_*` variables are no longer used.
+
+## Backups
+
+Admins can create, download and restore backups, and schedule them in the app. Scheduled backups go to local disk, S3-compatible storage (AWS, R2, MinIO, B2) or WebDAV. Off-site credentials come from `.env`:
+
+```env
+BACKUP_S3_ENDPOINT=        # leave empty for AWS
+BACKUP_S3_REGION=
+BACKUP_S3_BUCKET=
+BACKUP_S3_PREFIX=
+BACKUP_S3_ACCESS_KEY=
+BACKUP_S3_SECRET_KEY=
+
+BACKUP_WEBDAV_URL=         # an existing folder
+BACKUP_WEBDAV_USERNAME=
+BACKUP_WEBDAV_PASSWORD=
+```
+
+Off-site copies are kept locally too. The retention count applies to scheduled backups only; manual backups are never deleted automatically. Restoring replaces the whole database, so keep the same `AUTH_SECRET_KEY` or stored AI keys and IMAP passwords cannot be decrypted.
+
+## Newsletters
+
+Add an IMAP inbox in Settings and each sender becomes a feed. The connection uses TLS. Use a dedicated mailbox and, where your provider offers it, an app password. To reach a mail server on a private network, set `NEWSLETTER_ALLOW_PRIVATE_HOSTS=true`.
+
+## Reader app sync
+
+Apps that support the Google Reader API can sync with Newsy:
+
+- Server URL: `https://your-domain/api/greader`
+- Username: your Newsy username
+- Password: a personal `nsy_` API token from **Settings → API**
 
 ## Web Push and HTTPS
 
@@ -192,6 +287,19 @@ This runs a 3-container stack:
 - `newsy_db`
 
 The development setup is configured to work more easily on localhost without requiring HTTPS for auth cookies.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+TEST_DATABASE_URL=postgresql://postgres:pg@localhost:5432/newsy_test pytest
+(cd scheduler && go test ./...)
+(cd mcp_server && go test ./...)
+(cd ai-service && npm ci && npm test)
+(cd frontend && npm ci && npm run build)
+```
+
+The test database is wiped on each run, so its name must contain `test`. Without `TEST_DATABASE_URL`, database tests are skipped. Backup tests also need `pg_dump` and `psql`.
 
 ## External API
 

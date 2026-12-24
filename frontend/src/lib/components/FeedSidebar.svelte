@@ -12,6 +12,11 @@
 	import * as Tabs from '$lib/components/ui/tabs/index.js';
 	import * as Dialog from '$lib/components/ui/dialog/index.ts';
 	import TimezonePicker from '$lib/components/TimezonePicker.svelte';
+	import CategoryAiSettings from '$lib/components/settings/CategoryAiSettings.svelte';
+	import AiAccountSettings from '$lib/components/settings/AiAccountSettings.svelte';
+	import NewsletterSettings from '$lib/components/settings/NewsletterSettings.svelte';
+	import ReaderSyncHelp from '$lib/components/settings/ReaderSyncHelp.svelte';
+	import BackupSchedule from '$lib/components/settings/BackupSchedule.svelte';
 	import {
 		ChevronDown,
 		Copy,
@@ -20,6 +25,7 @@
 		KeyRound,
 		Pencil,
 		Trash2,
+		Search,
 		Settings,
 		Send,
 		GripVertical,
@@ -82,6 +88,7 @@
 	type ExternalApiConfig = {
 		enabled: boolean;
 		sse_enabled: boolean;
+		write_enabled: boolean;
 		public_base_url: string | null;
 		endpoints: {
 			categories: string;
@@ -113,12 +120,14 @@
 		onCategorySelect = () => {},
 		onFeedSelect = () => {},
 		onconfigchanged = () => {},
+		onSavedSearchSelect = () => {},
 		selectedCategory = 'all',
 		selectedFeedUrl = null
 	}: {
 		onCategorySelect?: (category: string) => void;
 		onFeedSelect?: (feedUrl: string, feedName: string) => void;
 		onconfigchanged?: () => void;
+		onSavedSearchSelect?: (queryText: string) => void;
 		selectedCategory?: string;
 		selectedFeedUrl?: string | null;
 	} = $props();
@@ -168,6 +177,7 @@
 	let telegramChatId = $state('');
 	let isSavingTelegramPreferences = $state(false);
 	let isSendingTelegramTest = $state(false);
+	let isSendingTelegramSample = $state(false);
 	let isUpdatingBrowserPush = $state(false);
 	let browserPushSupportMessage = $state<string | null>(null);
 	let externalApiConfig = $state<ExternalApiConfig | null>(null);
@@ -204,20 +214,35 @@
 	let keywordFilters = $state<any[]>([]);
 	let showFilterDialog = $state(false);
 	let editingFilter = $state<any | null>(null);
+	let filterFormError = $state('');
 	let filterForm = $state({
 		name: '',
 		category_id: null as number | null,
-		filter_type: 'keyword' as 'keyword' | 'topic',
+		feed_id: null as number | null,
+		mode: 'mute' as 'mute' | 'keep',
+		filter_type: 'keyword' as 'keyword' | 'topic' | 'mute',
 		filter_value: '',
 		auto_star: true,
 		auto_notify: true,
 		enabled: true
 	});
+
+	// Saved searches ("Searches" section in the sidebar)
+	let savedSearches = $state<any[]>([]);
+	let showSearchDialog = $state(false);
+	let editingSearch = $state<any | null>(null);
+	let searchFormError = $state('');
+	let searchForm = $state({ name: '', query_text: '' });
 	let aiFilterSubTab = $state('prompt');
 
 	// Derived
 	const categories = $derived(Object.keys(feedConfig));
 	const categoryOptions = $derived(categories.map((cat) => ({ value: cat, label: cat })));
+	const allFeedsFlat = $derived(
+		Object.entries(feedConfig).flatMap(([cat, feeds]) =>
+			feeds.map((f) => ({ ...f, category: cat }))
+		)
+	);
 
 	// Functions
 	async function loadFeedConfig() {
@@ -613,10 +638,11 @@
 			const response = await fetch('/api/external/config', {
 				method: 'PUT',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					enabled: externalApiConfig.enabled,
-					sse_enabled: externalApiConfig.sse_enabled
-				})
+			body: JSON.stringify({
+				enabled: externalApiConfig.enabled,
+				sse_enabled: externalApiConfig.sse_enabled,
+				write_enabled: externalApiConfig.write_enabled
+			})
 			});
 
 			if (!response.ok) {
@@ -1016,6 +1042,29 @@
 		}
 	}
 
+	async function sendTelegramSample() {
+		if (!notificationPreferences.telegram.configured) {
+			toast.error('Save your Telegram chat ID first');
+			return;
+		}
+
+		isSendingTelegramSample = true;
+		try {
+			const response = await fetch('/api/notifications/telegram/sample', {
+				method: 'POST'
+			});
+			if (!response.ok) {
+				const error = await response.json().catch(() => null);
+				throw new Error(error?.detail || 'Failed to send Telegram sample');
+			}
+			toast.success('Sample batch, filter, and system alerts sent to Telegram');
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : 'Failed to send Telegram sample');
+		} finally {
+			isSendingTelegramSample = false;
+		}
+	}
+
 	async function sendBrowserPushTest() {
 		try {
 			const response = await fetch('/api/notifications/push/test', {
@@ -1028,75 +1077,6 @@
 			toast.success('Browser push test sent');
 		} catch (error) {
 			toast.error(error instanceof Error ? error.message : 'Failed to send browser push test');
-		}
-	}
-
-	// AI Filter Functions
-	async function toggleCategoryAI(category: Category) {
-		const previousEnabled = category.ai_enabled;
-		category.ai_enabled = !category.ai_enabled;
-
-		try {
-			const response = await fetch(`/api/category/${category.id}/ai-settings`, {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					ai_prompt: category.ai_prompt,
-					ai_enabled: category.ai_enabled
-				})
-			});
-
-			if (!response.ok) throw new Error('Failed to update AI filter setting');
-
-			if (category.ai_enabled) {
-				toast.success('AI filter enabled. New articles will be filtered automatically.');
-			} else {
-				toast.success('AI filter disabled.');
-			}
-		} catch (error) {
-			category.ai_enabled = previousEnabled;
-			toast.error('Failed to update AI filter setting');
-		}
-	}
-
-	async function saveAIPrompt(category: Category, prompt: string) {
-		const previousPrompt = category.ai_prompt;
-		category.ai_prompt = prompt;
-
-		try {
-			const response = await fetch(`/api/category/${category.id}/ai-settings`, {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					ai_prompt: prompt,
-					ai_enabled: category.ai_enabled
-				})
-			});
-
-			if (!response.ok) throw new Error('Failed to save AI prompt');
-
-			toast.success('AI prompt saved. New articles will be filtered automatically.');
-		} catch (error) {
-			category.ai_prompt = previousPrompt;
-			toast.error('Failed to save AI prompt');
-		}
-	}
-
-	async function reprocessCategory(categoryId: number) {
-		try {
-			toast.info('Starting reprocessing...');
-			const response = await fetch(`/api/category/${categoryId}/reprocess-ai-filter`, {
-				method: 'POST'
-			});
-
-			if (!response.ok) throw new Error('Failed to reprocess category');
-
-			const result = await response.json();
-			toast.success(
-				`Reprocessing complete! ${result.stats.matched} of ${result.stats.total} articles matched`
-			);
-		} catch (error) {
-			toast.error('Failed to reprocess category');
 		}
 	}
 
@@ -1117,12 +1097,15 @@
 		filterForm = {
 			name: '',
 			category_id: null,
+			feed_id: null,
+			mode: 'mute',
 			filter_type: 'keyword',
 			filter_value: '',
 			auto_star: true,
 			auto_notify: true,
 			enabled: true
 		};
+		filterFormError = '';
 		showFilterDialog = true;
 	}
 
@@ -1131,20 +1114,33 @@
 		filterForm = {
 			name: filter.name,
 			category_id: filter.category_id,
+			feed_id: filter.feed_id ?? null,
+			mode: filter.mode === 'keep' ? 'keep' : 'mute',
 			filter_type: filter.filter_type,
 			filter_value: filter.filter_value,
 			auto_star: filter.auto_star,
 			auto_notify: filter.auto_notify,
 			enabled: filter.enabled
 		};
+		filterFormError = '';
 		showFilterDialog = true;
 	}
 
 	async function saveFilter() {
 		try {
+			filterFormError = '';
 			if (!filterForm.name.trim() || !filterForm.filter_value.trim()) {
-				toast.error('Name and filter value are required');
+				filterFormError = 'Name and filter value are required';
 				return;
+			}
+
+			const payload: any = { ...filterForm };
+			if (payload.filter_type === 'mute') {
+				payload.auto_star = false;
+				payload.auto_notify = false;
+			} else {
+				// Keep-mode is a mute-type behavior
+				payload.mode = 'mute';
 			}
 
 			const url = editingFilter ? `/api/filters/${editingFilter.id}` : '/api/filters';
@@ -1153,17 +1149,101 @@
 			const response = await fetch(url, {
 				method,
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(filterForm)
+				body: JSON.stringify(payload)
 			});
 
-			if (!response.ok) throw new Error('Failed to save filter');
+			if (!response.ok) {
+				const error = await response.json().catch(() => null);
+				const message =
+					error?.detail || error?.error || 'Failed to save filter';
+				filterFormError = message;
+				return;
+			}
 
 			toast.success(editingFilter ? 'Filter updated successfully' : 'Filter created successfully');
 			showFilterDialog = false;
 			await loadKeywordFilters();
 		} catch (error) {
 			console.error('Error saving filter:', error);
-			toast.error('Failed to save filter');
+			filterFormError = 'Failed to save filter';
+		}
+	}
+
+	// Saved search functions
+	async function loadSavedSearches() {
+		try {
+			const response = await fetch('/api/saved-searches');
+			if (!response.ok) throw new Error('Failed to load saved searches');
+			const data = await response.json();
+			savedSearches = data.saved_searches ?? [];
+		} catch (error) {
+			console.error('Error loading saved searches:', error);
+		}
+	}
+
+	function openAddSearchDialog() {
+		editingSearch = null;
+		searchForm = { name: '', query_text: '' };
+		searchFormError = '';
+		showSearchDialog = true;
+	}
+
+	function openEditSearchDialog(search: any) {
+		editingSearch = search;
+		searchForm = { name: search.name, query_text: search.query_text };
+		searchFormError = '';
+		showSearchDialog = true;
+	}
+
+	async function saveSearch() {
+		try {
+			searchFormError = '';
+			if (!searchForm.name.trim() || !searchForm.query_text.trim()) {
+				searchFormError = 'Name and query are required';
+				return;
+			}
+
+			const url = editingSearch ? `/api/saved-searches/${editingSearch.id}` : '/api/saved-searches';
+			const method = editingSearch ? 'PUT' : 'POST';
+
+			const response = await fetch(url, {
+				method,
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(searchForm)
+			});
+
+			if (!response.ok) {
+				const error = await response.json().catch(() => null);
+				searchFormError = error?.detail || error?.error || 'Failed to save search';
+				return;
+			}
+
+			toast.success(editingSearch ? 'Search updated' : 'Search saved');
+			showSearchDialog = false;
+			await loadSavedSearches();
+		} catch (error) {
+			console.error('Error saving search:', error);
+			searchFormError = 'Failed to save search';
+		}
+	}
+
+	async function deleteSavedSearch(searchId: number) {
+		if (!confirm('Delete this saved search?')) return;
+		try {
+			const response = await fetch(`/api/saved-searches/${searchId}`, { method: 'DELETE' });
+			if (!response.ok) throw new Error('Failed to delete search');
+			toast.success('Search deleted');
+			await loadSavedSearches();
+		} catch (error) {
+			console.error('Error deleting search:', error);
+			toast.error('Failed to delete search');
+		}
+	}
+
+	function runSavedSearch(search: any) {
+		onSavedSearchSelect(search.query_text);
+		if (sidebar.isMobile) {
+			sidebar.setOpenMobile(false);
 		}
 	}
 
@@ -1395,6 +1475,7 @@
 	// Lifecycle
 	onMount(() => {
 		loadFeedConfig();
+		loadSavedSearches();
 		loadCategories(); // Load categories to get counts
 		loadNotificationPreferences();
 		browserPushSupportMessage = getBrowserPushSupportMessage();
@@ -1435,6 +1516,69 @@
 						<span class="font-semibold">All Categories</span>
 					</Sidebar.MenuButton>
 				</Sidebar.MenuItem>
+			</Sidebar.Menu>
+		</Sidebar.Group>
+
+		<!-- Saved Searches -->
+		<Sidebar.Group class="py-1">
+			<Sidebar.GroupLabel class="px-2 py-1">
+				<div class="flex w-full items-center justify-between">
+					<span class="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+						<Search class="size-3.5" /> Searches
+					</span>
+					<button
+						type="button"
+						class="flex h-5 w-5 items-center justify-center rounded hover:bg-accent"
+						aria-label="New saved search"
+						title="New saved search"
+						onclick={openAddSearchDialog}
+					>
+						<Plus class="size-3.5" />
+					</button>
+				</div>
+			</Sidebar.GroupLabel>
+			<Sidebar.Menu>
+				{#each savedSearches as search (search.id)}
+					<Sidebar.MenuItem>
+						<div class="group flex items-center gap-1">
+							<Sidebar.MenuButton
+								onclick={() => runSavedSearch(search)}
+								class="min-w-0 flex-1 py-1"
+								title={search.query_text}
+							>
+								<span class="truncate text-sm">{search.name}</span>
+							</Sidebar.MenuButton>
+							{#if search.unread_count > 0}
+								<span
+									class="shrink-0 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary group-hover:hidden"
+								>
+									{search.unread_count}
+								</span>
+							{/if}
+							<div class="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+								<button
+									type="button"
+									class="flex h-5 w-5 items-center justify-center rounded hover:bg-accent"
+									aria-label="Edit search"
+									onclick={() => openEditSearchDialog(search)}
+								>
+									<Pencil class="size-3" />
+								</button>
+								<button
+									type="button"
+									class="flex h-5 w-5 items-center justify-center rounded text-destructive hover:bg-accent"
+									aria-label="Delete search"
+									onclick={() => deleteSavedSearch(search.id)}
+								>
+									<Trash2 class="size-3" />
+								</button>
+							</div>
+						</div>
+					</Sidebar.MenuItem>
+				{/each}
+				{#if savedSearches.length === 0}
+					<div class="px-2 py-1 text-xs text-muted-foreground">No saved searches yet</div>
+				{/if}
 			</Sidebar.Menu>
 		</Sidebar.Group>
 
@@ -1824,18 +1968,18 @@
 	}}
 >
 	<Dialog.Content
-		class="h-[100dvh] max-h-[100dvh] w-[100vw] max-w-[100vw] overflow-hidden rounded-none p-0 sm:h-[90vh] sm:max-h-[90vh] sm:w-full sm:max-w-2xl sm:rounded-lg lg:max-w-4xl xl:max-w-5xl"
+		class="h-[100dvh] max-h-[100dvh] w-[100vw] max-w-[100vw] grid-cols-[minmax(0,1fr)] overflow-hidden rounded-none p-0 sm:h-[90vh] sm:max-h-[90vh] sm:w-full sm:max-w-2xl sm:rounded-lg lg:max-w-4xl xl:max-w-5xl"
 	>
-		<div class="flex h-full min-h-0 flex-col">
+		<div class="flex h-full min-h-0 min-w-0 flex-col">
 			<div class="border-b px-4 pt-4 pr-12 pb-3 sm:px-6 sm:pt-6 sm:pb-4">
 				<h3 class="text-lg font-semibold">Settings</h3>
 				<p class="mt-1 text-xs text-muted-foreground sm:text-sm">
 					Categories, alerts, and reading preferences in one place.
 				</p>
 			</div>
-			<Tabs.Root bind:value={activeTab} class="flex min-h-0 flex-1 flex-col">
+			<Tabs.Root bind:value={activeTab} class="flex min-h-0 min-w-0 flex-1 flex-col">
 			<Tabs.List
-				class="-mx-0 flex h-auto w-full snap-x snap-mandatory justify-start gap-2 overflow-x-auto rounded-none border-b bg-transparent px-4 py-3 sm:mx-6 sm:mt-4 sm:grid sm:grid-cols-6 sm:gap-0 sm:overflow-visible sm:rounded-lg sm:border-0 sm:bg-muted sm:p-[3px]"
+				class="-mx-0 flex h-auto w-full snap-x snap-mandatory justify-start gap-2 overflow-x-auto rounded-none border-b bg-transparent px-4 py-3 sm:mx-6 sm:mt-4 sm:grid sm:w-auto sm:grid-cols-6 sm:gap-0 sm:overflow-visible sm:rounded-lg sm:border-0 sm:bg-muted sm:p-[3px]"
 			>
 					<Tabs.Trigger
 						value="categories"
@@ -1878,7 +2022,6 @@
 				</Tabs.List>
 				<Tabs.Content value="categories" class="mt-0 min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
 					<div
-						class="max-h-full overflow-y-auto"
 						use:dndzone={{ items: categoriesList }}
 						onconsider={handleDndConsider}
 						onfinalize={handleDndFinalize}
@@ -1984,94 +2127,54 @@
 							</div>
 						{/each}
 					</div>
+					{#if showCategorySettingsModal && activeTab === 'categories'}
+						<NewsletterSettings categories={categoriesList} />
+					{/if}
 				</Tabs.Content>
 				<Tabs.Content value="ai-filters" class="mt-0 min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
 					<div class="w-full">
-						<div class="mb-4 flex gap-2 border-b">
+						<div class="mb-4 flex gap-1 overflow-x-auto border-b sm:gap-2">
 							<button
 								type="button"
-								class="px-4 py-2 text-sm font-medium transition-colors {aiFilterSubTab === 'prompt'
+								class="shrink-0 px-2 py-2 text-sm font-medium transition-colors sm:px-4 {aiFilterSubTab === 'prompt'
 									? 'border-b-2 border-primary text-foreground'
 									: 'text-muted-foreground hover:text-foreground'}"
-								onclick={() => (aiFilterSubTab = 'prompt')}>Prompt-Based Filter</button
+								onclick={() => (aiFilterSubTab = 'prompt')}>Category filters</button
 							>
 							<button
 								type="button"
-								class="px-4 py-2 text-sm font-medium transition-colors {aiFilterSubTab ===
+								class="shrink-0 px-2 py-2 text-sm font-medium transition-colors sm:px-4 {aiFilterSubTab ===
 								'keywords'
 									? 'border-b-2 border-primary text-foreground'
 									: 'text-muted-foreground hover:text-foreground'}"
 								onclick={() => (aiFilterSubTab = 'keywords')}>Keywords & Topics</button
 							>
+							<button
+								type="button"
+								class="shrink-0 px-2 py-2 text-sm font-medium transition-colors sm:px-4 {aiFilterSubTab ===
+								'account'
+									? 'border-b-2 border-primary text-foreground'
+									: 'text-muted-foreground hover:text-foreground'}"
+								onclick={() => (aiFilterSubTab = 'account')}>AI account</button
+							>
 						</div>
 						{#if aiFilterSubTab === 'prompt'}
-							<div class="space-y-4 p-4">
-								<p class="mb-2 text-sm text-muted-foreground">
-									Enable AI filtering to define a custom prompt for each category.
-								</p>
-								<div class="max-h-[50vh] space-y-4 overflow-y-auto sm:max-h-[60vh]">
+							{#if activeTab === 'ai-filters'}
+								<div class="space-y-3 sm:px-4">
+									<p class="text-sm text-muted-foreground">
+										AI only runs in categories where you turn it on.
+									</p>
 									{#each categoriesList as category (category.id)}
-										<div class="space-y-3 rounded-lg border border-border bg-background p-4">
-											<div class="flex items-center justify-between">
-												<div class="flex items-center gap-3">
-													<h5 class="font-medium">{category.name}</h5>
-													{#if category.ai_enabled}
-														<span class="rounded bg-green-500/10 px-2 py-1 text-xs text-green-500"
-															>Active</span
-														>
-													{:else}
-														<span class="rounded bg-muted px-2 py-1 text-xs text-muted-foreground"
-															>Inactive</span
-														>
-													{/if}
-												</div>
-												<Switch.Switch
-													checked={category.ai_enabled}
-													onCheckedChange={() => toggleCategoryAI(category)}
-												/>
-											</div>
-											{#if category.ai_enabled || category.ai_prompt}
-												<div class="space-y-2">
-													<label class="text-xs font-medium text-muted-foreground"
-														>Filter Prompt</label
-													>
-													<textarea
-														bind:value={category.ai_prompt}
-														placeholder="e.g., I'm interested in articles about artificial intelligence, machine learning, and software development..."
-														class="min-h-[80px] w-full resize-none rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-														onblur={() => {
-															if (category.ai_prompt !== null && category.ai_prompt.trim() !== '') {
-																saveAIPrompt(category, category.ai_prompt);
-															}
-														}}
-													></textarea>
-													<div class="flex gap-2">
-														<Button
-															size="sm"
-															variant="outline"
-															onclick={() => {
-																if (category.ai_prompt) {
-																	saveAIPrompt(category, category.ai_prompt);
-																}
-															}}
-															disabled={!category.ai_prompt || category.ai_prompt.trim() === ''}
-															>Save Prompt</Button
-														>
-														<Button
-															size="sm"
-															variant="secondary"
-															onclick={() => reprocessCategory(category.id)}
-															disabled={!category.ai_enabled || !category.ai_prompt}
-															title="Filter existing articles with current prompt"
-															>Reprocess Existing Articles</Button
-														>
-													</div>
-												</div>
-											{/if}
-										</div>
+										<CategoryAiSettings {category} />
+									{:else}
+										<p class="text-sm text-muted-foreground">Add a category first.</p>
 									{/each}
 								</div>
-							</div>
+							{/if}
+						{:else if aiFilterSubTab === 'account'}
+							{#if activeTab === 'ai-filters'}
+								<div class="sm:px-4"><AiAccountSettings /></div>
+							{/if}
 						{:else}
 							<div class="space-y-4 p-4">
 								<div class="mb-4 flex items-center justify-between">
@@ -2103,8 +2206,18 @@
 																	class="rounded px-2 py-0.5 text-xs {filter.filter_type ===
 																	'keyword'
 																		? 'bg-blue-500/10 text-blue-500'
-																		: 'bg-purple-500/10 text-purple-500'}"
-																	>{filter.filter_type === 'keyword' ? 'Keyword' : 'Topic'}</span
+																		: filter.filter_type === 'mute'
+																			? filter.mode === 'keep'
+																				? 'bg-amber-500/10 text-amber-500'
+																				: 'bg-red-500/10 text-red-500'
+																			: 'bg-purple-500/10 text-purple-500'}"
+																	>{filter.filter_type === 'keyword'
+																		? 'Rule'
+																		: filter.filter_type === 'mute'
+																			? filter.mode === 'keep'
+																				? 'Keep'
+																				: 'Mute'
+																			: 'Smart'}</span
 																>
 																{#if filter.category_name}
 																	<span
@@ -2115,6 +2228,13 @@
 																	<span
 																		class="rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground"
 																		>Global</span
+																	>
+																{/if}
+																{#if filter.feed_name}
+																	<span
+																		class="truncate rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground"
+																		title="Scoped to this feed"
+																		>{filter.feed_name}</span
 																	>
 																{/if}
 																{#if filter.enabled}
@@ -2300,6 +2420,17 @@
 											{/if}
 											Send test
 										</Button>
+										<Button
+											variant="outline"
+											onclick={sendTelegramSample}
+											disabled={isSendingTelegramSample ||
+												!notificationPreferences.telegram.configured}
+										>
+											{#if isSendingTelegramSample}
+												<Loader2 class="mr-2 h-4 w-4 animate-spin" />
+											{/if}
+											Send sample
+										</Button>
 									</div>
 								</div>
 							{:else}
@@ -2372,6 +2503,9 @@
 				</Tabs.Content>
 				<Tabs.Content value="api" class="mt-0 min-h-0 flex-1 overflow-y-auto">
 					<div class="space-y-4 p-4 sm:p-5">
+						{#if activeTab === 'api'}
+							<ReaderSyncHelp username={$page.data.auth?.user?.username ?? ''} />
+						{/if}
 						{#if isLoadingExternalApiConfig && !externalApiConfig}
 							<div class="flex items-center justify-center py-12 text-sm text-muted-foreground">
 								<Loader2 class="mr-2 h-4 w-4 animate-spin" />
@@ -2395,6 +2529,7 @@
 											externalApiConfig = {
 												enabled: checked,
 												sse_enabled: checked ? externalApiConfig.sse_enabled : false,
+												write_enabled: checked ? externalApiConfig.write_enabled : false,
 												public_base_url: externalApiConfig.public_base_url,
 												endpoints: externalApiConfig.endpoints,
 												auth: externalApiConfig.auth
@@ -2420,6 +2555,33 @@
 													externalApiConfig = {
 														enabled: externalApiConfig.enabled,
 														sse_enabled: checked,
+														write_enabled: externalApiConfig.write_enabled,
+														public_base_url: externalApiConfig.public_base_url,
+														endpoints: externalApiConfig.endpoints,
+														auth: externalApiConfig.auth
+													};
+												}}
+											/>
+										</div>
+									</div>
+
+									<div class="rounded-md border p-3">
+										<div class="flex items-center justify-between gap-3">
+											<div>
+												<p class="text-sm font-medium">Allow write operations</p>
+												<p class="mt-1 text-xs text-muted-foreground">
+													Star and mark-read from external clients
+												</p>
+											</div>
+											<Switch.Switch
+												checked={externalApiConfig.write_enabled}
+												disabled={!externalApiConfig.enabled}
+												onCheckedChange={(checked) => {
+													if (!externalApiConfig) return;
+													externalApiConfig = {
+														enabled: externalApiConfig.enabled,
+														sse_enabled: externalApiConfig.sse_enabled,
+														write_enabled: checked,
 														public_base_url: externalApiConfig.public_base_url,
 														endpoints: externalApiConfig.endpoints,
 														auth: externalApiConfig.auth
@@ -2461,17 +2623,17 @@
 								</div>
 
 								<div class="mt-4 grid gap-3 lg:grid-cols-2">
-									<div>
+									<div class="min-w-0">
 										<p class="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
 											Fetch articles
 										</p>
-										<pre class="overflow-x-auto rounded-md bg-muted p-3 text-xs">{`curl -H "Authorization: Bearer <token>" "${getExternalEndpointUrl(externalApiConfig.endpoints.articles)}?limit=25"`}</pre>
+										<pre class="max-w-full overflow-x-auto rounded-md bg-muted p-3 text-xs">{`curl -H "Authorization: Bearer <token>" "${getExternalEndpointUrl(externalApiConfig.endpoints.articles)}?limit=25"`}</pre>
 									</div>
-									<div>
+									<div class="min-w-0">
 										<p class="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
 											Open SSE stream
 										</p>
-										<pre class="overflow-x-auto rounded-md bg-muted p-3 text-xs">{`curl -N -H "Authorization: Bearer <token>" "${getExternalEndpointUrl(externalApiConfig.endpoints.stream)}"`}</pre>
+										<pre class="max-w-full overflow-x-auto rounded-md bg-muted p-3 text-xs">{`curl -N -H "Authorization: Bearer <token>" "${getExternalEndpointUrl(externalApiConfig.endpoints.stream)}"`}</pre>
 									</div>
 								</div>
 							</div>
@@ -2666,6 +2828,9 @@
 									{/if}
 								{/if}
 							</div>
+							{#if activeTab === 'backup'}
+								<BackupSchedule onran={loadBackups} />
+							{/if}
 						{/if}
 
 						<!-- Data Export Section -->
@@ -2776,34 +2941,82 @@
 				<Select.Root type="single" bind:value={filterForm.filter_type}>
 					<Select.Trigger class="w-full">
 						{filterForm.filter_type === 'keyword'
-							? 'Keyword (Simple text matching)'
-							: 'Topic (AI-powered semantic matching)'}
+							? 'Rule (keyword logic)'
+							: filterForm.filter_type === 'mute'
+								? 'Mute (hide matching articles)'
+								: 'Smart (AI-powered semantic matching)'}
 					</Select.Trigger>
 					<Select.Content>
-						<Select.Item value="keyword">Keyword (Simple text matching)</Select.Item>
-						<Select.Item value="topic">Topic (AI-powered semantic matching)</Select.Item>
+						<Select.Item value="keyword">Rule (keyword logic)</Select.Item>
+						<Select.Item value="mute">Mute (hide matching articles)</Select.Item>
+						<Select.Item value="topic">Smart (AI-powered semantic matching)</Select.Item>
 					</Select.Content>
 				</Select.Root>
 				<p class="mt-1 text-xs text-muted-foreground">
 					{filterForm.filter_type === 'keyword'
-						? 'Matches exact text in article titles and descriptions'
-						: 'Uses AI to match articles semantically related to your topic'}
+						? 'Boolean matching on title + description — matches word forms too (run = running)'
+						: filterForm.filter_type === 'mute'
+							? 'Matching articles are marked read automatically and never notify'
+							: 'Uses AI to match articles semantically related to your topic. Runs in categories where AI is on, unless you change that in AI account.'}
 				</p>
 			</div>
+
+			<!-- Mute/Keep Mode (mute-type filters only) -->
+			{#if filterForm.filter_type === 'mute'}
+				<div>
+					<label class="mb-1 block text-sm font-medium">Behavior</label>
+					<Select.Root type="single" bind:value={filterForm.mode}>
+						<Select.Trigger class="w-full">
+							{filterForm.mode === 'keep'
+								? 'Keep only matching articles'
+								: 'Mute matching articles'}
+						</Select.Trigger>
+						<Select.Content>
+							<Select.Item value="mute">Mute matching articles</Select.Item>
+							<Select.Item value="keep">Keep only matching articles</Select.Item>
+						</Select.Content>
+					</Select.Root>
+					<p class="mt-1 text-xs text-muted-foreground">
+						{#if filterForm.mode === 'keep'}
+							Inverse mute: within this filter's scope, articles NOT matching are marked read
+							silently. Pure exclusions like <code>-cricket</code> become "everything except".
+						{:else}
+							Matching articles are marked read automatically and never notify
+						{/if}
+					</p>
+				</div>
+			{/if}
 
 			<!-- Filter Value -->
 			<div>
 				<label class="mb-1 block text-sm font-medium">
-					{filterForm.filter_type === 'keyword' ? 'Keyword' : 'Topic Description'}
+					{filterForm.filter_type === 'keyword'
+						? 'Rule'
+						: filterForm.filter_type === 'mute'
+							? (filterForm.mode === 'keep' ? 'Keep Rule' : 'Mute Words')
+							: 'Topic Description'}
 				</label>
-				{#if filterForm.filter_type === 'keyword'}
+				{#if filterForm.filter_type !== 'topic'}
 					<Input
 						type="text"
 						bind:value={filterForm.filter_value}
-						placeholder="e.g., OpenAI, GPT-4, artificial intelligence"
+						placeholder={
+							filterForm.filter_type === 'mute'
+								? 'e.g., ipl OR cricket NOT hockey'
+								: 'e.g., semiconductor AND (india OR cabinet) NOT cricket'
+						}
 					/>
 					<p class="mt-1 text-xs text-muted-foreground">
-						Case-insensitive text that will be searched in article content
+						{#if filterForm.filter_type === 'mute'}
+							Words or logic: <code>ipl</code>, <code>ipl OR cricket</code>,
+							<code>-editorial</code>, <code>"press release"</code>,
+							<code>source:techcrunch</code>
+						{:else}
+							Use <code>AND</code>, <code>OR</code>, <code>NOT</code>, parentheses,
+							<code>"exact phrases"</code>, and fields like
+							<code>title:</code>, <code>source:</code>, <code>category:</code>. Regex
+							escape hatch: <code>re:(sponsored|promoted)</code>
+						{/if}
 					</p>
 				{:else}
 					<textarea
@@ -2813,6 +3026,11 @@
 					></textarea>
 					<p class="mt-1 text-xs text-muted-foreground">
 						Describe the topic you're interested in. Be specific for better AI matching.
+					</p>
+				{/if}
+				{#if filterFormError}
+					<p class="mt-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+						{filterFormError}
 					</p>
 				{/if}
 			</div>
@@ -2849,36 +3067,71 @@
 				</p>
 			</div>
 
-			<!-- Auto-Star Switch -->
-			<div class="flex items-center justify-between rounded-lg border p-4">
-				<div class="space-y-0.5">
-					<label class="cursor-pointer text-sm font-medium">
-						Automatically star matching articles
-					</label>
-					<p class="text-xs text-muted-foreground">
-						Articles that match this filter will be automatically starred
+			<!-- Feed Scope (rule filters only) -->
+			{#if filterForm.filter_type !== 'topic'}
+				<div>
+					<label class="mb-1 block text-sm font-medium">Feed Scope</label>
+					<Select.Root
+						type="single"
+						value={filterForm.feed_id?.toString() ?? 'null'}
+						onValueChange={(v) => {
+							filterForm.feed_id = v === 'null' || !v ? null : parseInt(v, 10);
+						}}
+					>
+						<Select.Trigger class="w-full">
+							{filterForm.feed_id
+								? (allFeedsFlat.find((f) => f.id === filterForm.feed_id)?.name ??
+									'Select feed')
+								: 'All Feeds'}
+						</Select.Trigger>
+						<Select.Content>
+							<Select.Item value="null">All Feeds</Select.Item>
+							{#each allFeedsFlat as feed (feed.id)}
+								<Select.Item value={feed.id.toString()}>
+									{feed.name}
+									<span class="text-muted-foreground">({feed.category})</span>
+								</Select.Item>
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<p class="mt-1 text-xs text-muted-foreground">
+						Restrict this filter to a single feed, or let it apply everywhere
 					</p>
 				</div>
-				<Switch.Switch
-					checked={filterForm.auto_star}
-					onCheckedChange={(checked) => (filterForm.auto_star = checked)}
-				/>
-			</div>
+			{/if}
 
-			<!-- Auto-Notify Switch -->
-			<div class="flex items-center justify-between rounded-lg border p-4">
-				<div class="space-y-0.5">
-					<label class="cursor-pointer text-sm font-medium"> Send priority alert </label>
-					<p class="text-xs text-muted-foreground">
-						Create a high-priority in-app alert and forward it to your connected channels when a
-						match is found
-					</p>
+			<!-- Auto-Star Switch (not applicable to mute filters) -->
+			{#if filterForm.filter_type !== 'mute'}
+				<div class="flex items-center justify-between rounded-lg border p-4">
+					<div class="space-y-0.5">
+						<label class="cursor-pointer text-sm font-medium">
+							Automatically star matching articles
+						</label>
+						<p class="text-xs text-muted-foreground">
+							Articles that match this filter will be automatically starred
+						</p>
+					</div>
+					<Switch.Switch
+						checked={filterForm.auto_star}
+						onCheckedChange={(checked) => (filterForm.auto_star = checked)}
+					/>
 				</div>
-				<Switch.Switch
-					checked={filterForm.auto_notify}
-					onCheckedChange={(checked) => (filterForm.auto_notify = checked)}
-				/>
-			</div>
+
+				<!-- Auto-Notify Switch -->
+				<div class="flex items-center justify-between rounded-lg border p-4">
+					<div class="space-y-0.5">
+						<label class="cursor-pointer text-sm font-medium"> Send priority alert </label>
+						<p class="text-xs text-muted-foreground">
+							Create a high-priority in-app alert and forward it to your connected channels when a
+							match is found
+						</p>
+					</div>
+					<Switch.Switch
+						checked={filterForm.auto_notify}
+						onCheckedChange={(checked) => (filterForm.auto_notify = checked)}
+					/>
+				</div>
+			{/if}
 
 			<!-- Enabled Switch -->
 			<div class="flex items-center justify-between rounded-lg border p-4">
@@ -2897,6 +3150,45 @@
 		<div class="mt-6 flex justify-end gap-2">
 			<Button variant="outline" onclick={() => (showFilterDialog = false)}>Cancel</Button>
 			<Button onclick={saveFilter}>{editingFilter ? 'Update Filter' : 'Create Filter'}</Button>
+		</div>
+	</Dialog.Content>
+</Dialog.Root>
+
+<!-- Saved Search Dialog -->
+<Dialog.Root open={showSearchDialog} onOpenChange={(o) => (showSearchDialog = o)}>
+	<Dialog.Content class="mx-4 max-w-lg p-6">
+		<h3 class="mb-4 text-lg font-semibold">{editingSearch ? 'Edit Search' : 'New Saved Search'}</h3>
+		<div class="space-y-4">
+			<div>
+				<label class="mb-1 block text-sm font-medium">Name</label>
+				<Input
+					type="text"
+					bind:value={searchForm.name}
+					placeholder="e.g., AI regulation, Pg tips"
+				/>
+			</div>
+			<div>
+				<label class="mb-1 block text-sm font-medium">Query</label>
+				<Input
+					type="text"
+					bind:value={searchForm.query_text}
+					placeholder='e.g., ai AND (regulation OR "eu act") NOT sci-fi'
+				/>
+				<p class="mt-1 text-xs text-muted-foreground">
+					Same grammar as rule filters: <code>AND</code>, <code>OR</code>, <code>NOT</code>,
+					parentheses, <code>"exact phrases"</code>, fields like <code>title:</code> /
+					<code>source:</code>, regex via <code>re:(...)</code>
+				</p>
+				{#if searchFormError}
+					<p class="mt-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+						{searchFormError}
+					</p>
+				{/if}
+			</div>
+		</div>
+		<div class="mt-6 flex justify-end gap-2">
+			<Button variant="outline" onclick={() => (showSearchDialog = false)}>Cancel</Button>
+			<Button onclick={saveSearch}>{editingSearch ? 'Update Search' : 'Save Search'}</Button>
 		</div>
 	</Dialog.Content>
 </Dialog.Root>

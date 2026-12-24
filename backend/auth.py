@@ -601,6 +601,9 @@ def require_session_user(request: Request) -> dict[str, Any]:
 
 
 def is_public_api_path(path: str, method: str) -> bool:
+    # The Google Reader API authenticates its own requests (see reader_api.py).
+    if path.startswith("/api/greader/"):
+        return True
     return (method.upper(), path) in PUBLIC_API_ENDPOINTS
 
 

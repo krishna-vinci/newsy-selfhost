@@ -23,6 +23,7 @@ services:
     volumes:
       - .:/app
       - /app/frontend/node_modules
+      - /app/ai-service/node_modules
       - backup_data:/app/data/backups
       - reports_data:/app/reports
     restart: unless-stopped
@@ -30,6 +31,30 @@ services:
       - db-net
     depends_on:
       - newsy_db
+
+  newsy-mcp:
+    build:
+      context: ./mcp_server
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      - NEWSY_BASE_URL=http://newsy-app:8765
+      - NEWSY_MCP_HOST=0.0.0.0
+      - NEWSY_MCP_PORT=8766
+    ports:
+      - "${NEWSY_MCP_HOST_PORT:-8766}:8766"
+    restart: unless-stopped
+    networks:
+      - db-net
+    depends_on:
+      - newsy-app
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8766/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   go-scheduler:
     build:
