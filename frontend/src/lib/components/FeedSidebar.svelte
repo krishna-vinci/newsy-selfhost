@@ -2957,7 +2957,7 @@
 						? 'Boolean matching on title + description — matches word forms too (run = running)'
 						: filterForm.filter_type === 'mute'
 							? 'Matching articles are marked read automatically and never notify'
-							: 'Uses AI to match articles semantically related to your topic'}
+							: 'Uses AI to match articles semantically related to your topic. Runs in categories where AI is on, unless you change that in AI account.'}
 				</p>
 			</div>
 

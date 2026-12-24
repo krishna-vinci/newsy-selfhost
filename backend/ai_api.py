@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import APIRouter, HTTPException, Request
 
 import backend.ai_client as ai_client
-from backend import ai_filter, cache, database, keyword_filter, secret_box
+from backend import ai_filter, cache, database, keyword_filter
 from backend.auth import require_request_user
 
 logger = logging.getLogger(__name__)
@@ -114,6 +114,14 @@ async def update_category_ai_settings(category_id: int, request: Request):
     }
 
 
+def _problem(error: Exception) -> str:
+    return {
+        "auth": "The AI provider rejected your key or sign-in. Connect it again.",
+        "not_configured": "Connect an AI provider for filtering first.",
+        "rate_limited": "The AI provider's limit is reached. Try again later.",
+    }.get(getattr(error, "kind", ""), "The AI service is unavailable. Try again later.")
+
+
 @router.post("/category/{category_id}/ai-preview")
 async def preview(category_id: int, request: Request):
     """Try a prompt on the newest articles. Fills the answer cache, records no decisions."""
@@ -153,7 +161,7 @@ async def preview(category_id: int, request: Request):
             except Exception as e:
                 logger.warning("AI preview failed for article %s: %s", article["id"], e)
                 if not items:
-                    raise HTTPException(503, "AI service unavailable")
+                    raise HTTPException(503, _problem(e))
                 break
             probability = result[0]
             tokens += result[3]
@@ -167,18 +175,31 @@ async def preview(category_id: int, request: Request):
     return {"items": items, "tokens": tokens}
 
 
-async def _ai_settings_json(user_id: int) -> dict:
-    settings = await ai_client.user_settings(user_id)
-    return {
-        key: settings.get(key)
-        for key in ("classifier_model", "chat_model", "daily_token_budget", "has_own_key")
-    }
-
-
 @router.get("/ai/settings")
 async def get_ai_settings(request: Request):
     user = require_request_user(request)
-    return await _ai_settings_json(user["id"])
+    return await ai_client.user_settings(user["id"])
+
+
+async def _save_settings(user_id: int, changes: dict):
+    """`changes` maps user_ai_settings columns, never raw input keys, to values."""
+    names = list(changes)
+    async with _db() as conn:
+        await conn.execute(
+            f"INSERT INTO user_ai_settings (user_id, {', '.join(names)}) "
+            f"VALUES ($1, {', '.join(f'${i}' for i in range(2, len(names) + 2))}) "
+            f"ON CONFLICT (user_id) DO UPDATE SET "
+            f"{', '.join(f'{n} = EXCLUDED.{n}' for n in names)}, updated_at = NOW()",
+            user_id, *changes.values(),
+        )
+
+
+async def _providers(user_id: int) -> dict[str, dict]:
+    try:
+        return {p["id"]: p for p in await ai_client.list_providers(user_id)}
+    except ai_client.AIError as e:
+        logger.warning("Provider list unavailable: %s", e)
+        raise HTTPException(503, "The AI service is unavailable. Try again later.") from None
 
 
 @router.put("/ai/settings")
@@ -195,48 +216,120 @@ async def put_ai_settings(request: Request):
             raise HTTPException(400, "daily_token_budget must be a positive number")
         changes["daily_token_budget"] = budget
 
-    models = [(key, kind) for key, kind in (("classifier_model", "classifier"), ("chat_model", "chat")) if key in body]
-    if models:
-        try:
-            available = await ai_client.list_models()
-        except Exception as e:
-            logger.warning("Model list unavailable: %s", e)
-            available = {}
-        for key, kind in models:
-            model = body[key] or None
-            if model is not None and (not isinstance(model, str) or len(model) > 100):
-                raise HTTPException(400, f"Invalid {key}")
-            if model and available.get(kind) and model not in available[kind]:
-                raise HTTPException(400, f"Unknown {key}")
-            changes[key] = model
+    for key in ("second_opinion", "topics_everywhere"):
+        if key in body:
+            if not isinstance(body[key], bool):
+                raise HTTPException(400, f"{key} must be true or false")
+            changes[key] = body[key]
 
-    if "api_key" in body:
-        key = body["api_key"]
-        if not isinstance(key, str) or len(key) > 500:
-            raise HTTPException(400, "api_key must be text")
-        changes["api_key_encrypted"] = secret_box.encrypt(key.strip()) if key.strip() else None
+    roles = [role for role in ("classifier", "chat") if f"{role}_model" in body or f"{role}_provider" in body]
+    if roles:
+        providers = await _providers(user["id"])
+        for role in roles:
+            provider = providers.get(str(body.get(f"{role}_provider")))
+            if provider is None or not provider["connected"]:
+                raise HTTPException(400, f"Connect the {role} provider first")
+            if body.get(f"{role}_model") not in provider[role]:
+                raise HTTPException(400, f"Unknown {role}_model for {provider['name']}")
+            changes[f"{role}_provider"] = provider["id"]
+            changes[f"{role}_model"] = body[f"{role}_model"]
 
     if changes:
-        names = list(changes)
-        async with _db() as conn:
+        await _save_settings(user["id"], changes)
+    return await ai_client.user_settings(user["id"])
+
+
+async def _use_for_idle_roles(user_id: int, provider_id: str):
+    """Put a newly connected provider to work where nothing works yet."""
+    settings = await ai_client.user_settings(user_id)
+    idle = [role for role in ("classifier", "chat") if not settings[f"{role}_ready"]]
+    if not idle:
+        return
+    provider = (await _providers(user_id)).get(provider_id)
+    changes = {}
+    for role in idle:
+        if provider and provider[f"default_{role}"]:
+            changes[f"{role}_provider"] = provider_id
+            changes[f"{role}_model"] = provider[f"default_{role}"]
+    if changes:
+        await _save_settings(user_id, changes)
+
+
+@router.get("/ai/providers")
+async def get_providers(request: Request):
+    user = require_request_user(request)
+    return {"providers": list((await _providers(user["id"])).values())}
+
+
+@router.put("/ai/providers/{provider_id}")
+async def put_provider_key(provider_id: str, request: Request):
+    user = require_request_user(request)
+    key = (await _body(request)).get("api_key")
+    if not isinstance(key, str) or not key.strip() or len(key) > 500 or not key.strip().isprintable():
+        raise HTTPException(400, "Enter an API key")
+    provider = (await _providers(user["id"])).get(provider_id)
+    if provider is None or not provider["api_key"]:
+        raise HTTPException(404, "This provider does not take an API key")
+    await ai_client.save_connection(user["id"], provider_id, {"type": "api_key", "key": key.strip()})
+    await _use_for_idle_roles(user["id"], provider_id)
+    return {"success": True}
+
+
+@router.delete("/ai/providers/{provider_id}")
+async def delete_provider(provider_id: str, request: Request):
+    """Disconnect, and put roles that used it back on the server default."""
+    user = require_request_user(request)
+    async with _db() as conn:
+        async with conn.transaction():
             await conn.execute(
-                f"INSERT INTO user_ai_settings (user_id, {', '.join(names)}) "
-                f"VALUES ($1, {', '.join(f'${i}' for i in range(2, len(names) + 2))}) "
-                f"ON CONFLICT (user_id) DO UPDATE SET "
-                f"{', '.join(f'{n} = EXCLUDED.{n}' for n in names)}, updated_at = NOW()",
-                user["id"], *changes.values(),
+                "DELETE FROM ai_connections WHERE user_id = $1 AND provider = $2", user["id"], provider_id
             )
-    return await _ai_settings_json(user["id"])
+            if provider_id != ai_client.SERVER_PROVIDER:
+                for role in ("classifier", "chat"):
+                    await conn.execute(
+                        f"UPDATE user_ai_settings SET {role}_provider = NULL, {role}_model = NULL "
+                        f"WHERE user_id = $1 AND {role}_provider = $2",
+                        user["id"], provider_id,
+                    )
+    return {"success": True}
 
 
-@router.get("/ai/models")
-async def get_models(request: Request):
-    require_request_user(request)
+@asynccontextmanager
+async def _login_errors():
     try:
-        return await ai_client.list_models()
-    except Exception as e:
-        logger.warning("Model list unavailable: %s", e)
-        return {"classifier": [], "chat": []}
+        yield
+    except ai_client.AIError as e:
+        logger.warning("AI sign-in failed: %s", e)
+        raise HTTPException(400, str(e) if e.kind == "not_configured" else "The sign-in failed. Try again.") from None
+
+
+@router.post("/ai/providers/{provider_id}/login")
+async def start_login(provider_id: str, request: Request):
+    user = require_request_user(request)
+    async with _login_errors():
+        return await ai_client.start_login(user["id"], provider_id)
+
+
+@router.post("/ai/logins/{login_id}")
+async def poll_login(login_id: str, request: Request):
+    """Check a sign-in, passing on the address the user pasted, if any."""
+    user = require_request_user(request)
+    value = (await _body(request)).get("value")
+    if value is not None and (not isinstance(value, str) or len(value) > 5000):
+        raise HTTPException(400, "Paste the address from your browser")
+    async with _login_errors():
+        view = await ai_client.poll_login(user["id"], login_id, value)
+    if view["state"] == "done":
+        await _use_for_idle_roles(user["id"], view["provider"])
+    return view
+
+
+@router.delete("/ai/logins/{login_id}")
+async def cancel_login(login_id: str, request: Request):
+    user = require_request_user(request)
+    async with _login_errors():
+        await ai_client.cancel_login(user["id"], login_id)
+    return {"success": True}
 
 
 @router.get("/ai/usage")
@@ -246,17 +339,13 @@ async def get_usage(request: Request):
     used = await ai_client.tokens_used_today(user["id"])
     async with _db() as conn:
         rows = await conn.fetch(
-            "SELECT feature, model, SUM(input_tokens)::bigint AS input_tokens, "
+            "SELECT feature, provider, model, SUM(input_tokens)::bigint AS input_tokens, "
             "SUM(output_tokens)::bigint AS output_tokens, SUM(cost_usd) AS cost_usd FROM ai_usage "
             "WHERE user_id = $1 AND created_at >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' "
-            "GROUP BY feature, model ORDER BY feature, model",
+            "GROUP BY feature, provider, model ORDER BY feature, provider, model",
             user["id"],
         )
-    try:
-        quota = await ai_client.quota(api_key=settings.get("api_key"))
-    except Exception as e:
-        logger.warning("Quota unavailable: %s", e)
-        quota = None
+    quota = await ai_client.quota(user["id"])
     return {
         "today": {"input_tokens": used, "budget": settings.get("daily_token_budget")},
         "month": [dict(row) for row in rows],
@@ -275,8 +364,10 @@ async def get_status(request: Request):
             "WHERE d.user_id = $1 AND d.status = 'pending'",
             user["id"],
         )
-    if not settings.get("api_key"):
-        state, message = "not_configured", "Add an API key to use AI features."
+    if settings["classifier_needs_login"] or settings["chat_needs_login"]:
+        state, message = "not_configured", "A sign-in has expired. Connect it again in AI account."
+    elif not settings["classifier_ready"]:
+        state, message = "not_configured", "Connect an AI provider that can filter articles."
     elif await ai_filter.budget_spent(user["id"]):
         state, message = "budget", "Today's AI token budget is used up."
     elif counts["failed"]:

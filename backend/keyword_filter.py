@@ -317,6 +317,8 @@ async def process_article_filters(
             for f in await get_active_filters(conn, user_id, category_id, feed_id)
             if f["filter_type"] == "topic"
         ]
+        if topic_filters and not await ai_filter.topics_allowed(conn, user_id, category_id):
+            topic_filters = []
         for filter_dict in topic_filters:
             matched = await ai_filter.match_topic(
                 conn, user_id, title, source, description, filter_dict["filter_value"]

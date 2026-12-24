@@ -42,7 +42,7 @@
 			icon: BrainCircuit,
 			title: 'AI-powered filtering',
 			description:
-				'Bring an OpenCode Go key. Per-category relevance scoring, automatic summaries, and signal-from-noise filtering.',
+				'Use a plan you already have or an API key. Per-category relevance scoring, automatic summaries, and signal-from-noise filtering.',
 			detail: 'A small classifier picks articles and a larger model writes summaries, with a daily token budget.',
 			accent: 'from-violet-500/20 to-purple-500/10',
 			iconBg: 'bg-violet-500/10 text-violet-600 dark:text-violet-400'

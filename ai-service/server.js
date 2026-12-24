@@ -2,12 +2,11 @@ import { timingSafeEqual, createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 import { createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
+import { Logins } from "./logins.js";
+import { PROVIDERS } from "./providers.js";
 
-const PROVIDER = "opencode-go";
 const USAGE_URL = "https://opencode.ai/inference/go/v1/usage";
 const MAX_BODY_BYTES = 1024 * 1024;
-const PLACEHOLDER_KEY = "your-opencode-api-key-here";
 // Models that cannot switch thinking off spend part of max_tokens on it.
 const THINKING_HEADROOM_TOKENS = 1024;
 const ERROR_STATUS = {
@@ -67,26 +66,61 @@ async function readJson(req) {
   throw new ServiceError("bad_response", "Request body must be a JSON object", 400);
 }
 
+// Requests carry their credential, so nothing may come from this process's environment.
+const NO_AMBIENT_AUTH = { env: async () => undefined, fileExists: async () => false };
+
+/** Models for one request. The credential is used as is: refreshing would rotate it without saving it. */
+function modelsFor(provider, credential) {
+  const usable = credential?.type === "oauth" ? { ...credential, expires: Number.MAX_SAFE_INTEGER } : credential;
+  const models = createModels({
+    authContext: NO_AMBIENT_AUTH,
+    credentials: {
+      read: async () => usable,
+      list: async () => (usable ? [{ providerId: provider.id, type: usable.type }] : []),
+      modify: async () => usable,
+      delete: async () => {},
+    },
+  });
+  models.setProvider(provider);
+  return models;
+}
+
+function refreshError(error) {
+  const text = `${error?.message ?? ""} ${error?.cause?.message ?? ""}`;
+  return /invalid_grant|unauthorized|\b40[013]\b/i.test(text)
+    ? new ServiceError("auth", "The sign-in is no longer valid")
+    : new ServiceError("unavailable", "Could not renew the sign-in");
+}
+
 export function createService({
-  models = defaultModels(),
+  providers = PROVIDERS,
+  logins = new Logins(),
   env = process.env,
   fetchImpl = fetch,
   classifyTimeoutMs = 20_000,
   completeTimeoutMs = 90_000,
+  refreshTimeoutMs = 15_000,
 } = {}) {
-  const resolveKey = (body) => {
-    const key = body.apiKey || env.OPENCODE_API_KEY;
-    return key && key !== PLACEHOLDER_KEY ? key : null;
+  const registry = new Map(providers.map((entry) => [entry.provider.id, entry]));
+  const requireProvider = (id) => {
+    const entry = registry.get(id);
+    if (!entry) throw new ServiceError("not_configured", "Unknown AI provider", 400);
+    return entry;
   };
-  const requireKey = (body) => {
-    const key = resolveKey(body);
-    if (!key) throw new ServiceError("not_configured", "No OpenCode API key configured");
-    return key;
+  const requireOAuth = (body) => {
+    const entry = requireProvider(body.provider);
+    if (!entry.login) throw new ServiceError("not_configured", "This provider has no sign-in", 400);
+    return entry;
   };
-  const requireModel = (type, id) => {
-    const model = models.getModelOfType(type, PROVIDER, id);
+  const isCredential = (value) =>
+    (value?.type === "api_key" && isText(value.key)) || (value?.type === "oauth" && isText(value.access));
+  const setUp = (type, body) => {
+    const { provider } = requireProvider(body.provider);
+    if (!isCredential(body.credential)) throw new ServiceError("not_configured", "No AI credential configured");
+    const models = modelsFor(provider, body.credential);
+    const model = models.getModelOfType(type, provider.id, body.model);
     if (!model) throw new ServiceError("not_configured", `Unknown ${type} model`, 400);
-    return model;
+    return { models, model };
   };
   const requireFields = (body, fields) => {
     for (const [name, ok] of Object.entries(fields)) {
@@ -99,19 +133,87 @@ export function createService({
   const routes = {
     "GET /health": async () => ({ status: "ok" }),
 
-    "GET /models": async () => ({
-      classifier: models.getModelsOfType("classifier", PROVIDER).map((m) => m.id),
-      chat: models.getModelsOfType("chat", PROVIDER).map((m) => m.id),
-    }),
+    // Models depend on the credential: a plan may include fewer than an API key.
+    "POST /providers": async (req) => {
+      const { credentials = {} } = await readJson(req);
+      return {
+        providers: await Promise.all(
+          providers.map(async ({ provider, apiKey, login, classifier, chat }) => {
+            const credential = credentials[provider.id];
+            const models = modelsFor(provider, isCredential(credential) ? credential : { type: "api_key", key: "none" });
+            const listed = async (type) => {
+              const found =
+                credential || apiKey
+                  ? await models.getAvailableOfType(type, provider.id)
+                  : models.getModelsOfType(type, provider.id);
+              return found.map((model) => model.id);
+            };
+            const [classifiers, chats] = [await listed("classifier"), await listed("chat")];
+            const pick = (wanted, ids) => (ids.includes(wanted) ? wanted : (ids[0] ?? null));
+            return {
+              id: provider.id,
+              name: provider.name,
+              api_key: Boolean(apiKey),
+              login: login ?? null,
+              login_label: login ? (provider.auth.oauth.loginLabel ?? `Sign in with ${provider.name}`) : null,
+              classifier: classifiers,
+              chat: chats,
+              default_classifier: pick(classifier, classifiers),
+              default_chat: pick(chat, chats),
+            };
+          }),
+        ),
+      };
+    },
+
+    "POST /login/start": async (req) => {
+      const body = await readJson(req);
+      const { provider } = requireOAuth(body);
+      requireFields(body, { owner: isText, deviceId: isText });
+      const models = modelsFor(provider);
+      return logins.start({
+        owner: body.owner,
+        provider: provider.id,
+        run: (interaction) =>
+          models.login(provider.id, "oauth", interaction, { agentName: "Newsy", getDeviceId: () => body.deviceId }),
+      });
+    },
+
+    "POST /login/poll": async (req) => {
+      const body = await readJson(req);
+      const session = logins.get(body.id, body.owner);
+      if (!session) throw new ServiceError("not_configured", "This sign-in has expired. Start again.", 404);
+      return logins.poll(session, isText(body.value) ? body.value.trim() : undefined);
+    },
+
+    "POST /login/cancel": async (req) => {
+      const body = await readJson(req);
+      const session = logins.get(body.id, body.owner);
+      if (session) logins.end(session);
+      return { ok: true };
+    },
+
+    "POST /refresh": async (req) => {
+      const body = await readJson(req);
+      const { provider } = requireOAuth(body);
+      requireFields(body, { credential: (v) => v?.type === "oauth" });
+      try {
+        const renewed = await provider.auth.oauth.refresh(body.credential, AbortSignal.timeout(refreshTimeoutMs));
+        // Some providers return only the tokens; keep the rest, such as Copilot's model list.
+        return { credential: { ...body.credential, ...renewed } };
+      } catch (error) {
+        throw refreshError(error);
+      }
+    },
 
     "POST /classify": async (req) => {
       const body = await readJson(req);
       requireFields(body, { model: isText, state: isObject, questions: isObject });
-      const model = requireModel("classifier", body.model);
+      const { models, model } = setUp("classifier", body);
       const result = await models.classify(
         model,
         { state: body.state, questions: body.questions },
-        { apiKey: requireKey(body), signal: AbortSignal.timeout(classifyTimeoutMs) },
+        { signal: AbortSignal.timeout(classifyTimeoutMs) },
       );
       if (result.stopReason !== "stop") throw errorFromPi(result);
       return { answers: result.answers, usage: usageOf(result.usage), model: model.id };
@@ -125,7 +227,7 @@ export function createService({
         prompt: isText,
         maxTokens: (v) => Number.isInteger(v) && v > 0,
       });
-      const model = requireModel("chat", body.model);
+      const { models, model } = setUp("chat", body);
       const [lowest] = model.reasoning ? getSupportedThinkingLevels(model) : ["off"];
       const thinks = lowest !== "off";
       const result = await models.completeSimple(
@@ -135,7 +237,6 @@ export function createService({
           messages: [{ role: "user", content: body.prompt, timestamp: Date.now() }],
         },
         {
-          apiKey: requireKey(body),
           signal: AbortSignal.timeout(completeTimeoutMs),
           maxTokens: body.maxTokens + (thinks ? THINKING_HEADROOM_TOKENS : 0),
           ...(thinks && { reasoning: lowest }),
@@ -152,7 +253,7 @@ export function createService({
     },
 
     "POST /usage": async (req) => {
-      const key = resolveKey(await readJson(req));
+      const { apiKey: key } = await readJson(req);
       if (!key) return { usage: null };
       try {
         const response = await fetchImpl(USAGE_URL, {
@@ -190,12 +291,6 @@ export function createService({
       });
     }
   });
-}
-
-function defaultModels() {
-  const models = createModels();
-  models.setProvider(opencodeGoProvider());
-  return models;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

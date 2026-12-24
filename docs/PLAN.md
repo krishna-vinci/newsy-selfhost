@@ -1,7 +1,7 @@
 # Newsy implementation plan
 
 Out of scope by decision: SSO, admin user management, extra notification channels
-(only web push + Telegram), self-hosted LLMs, OpenRouter. Deferred: sharing one
+(only web push + Telegram), self-hosted LLMs. Deferred: sharing one
 fetched feed copy across users.
 
 ## Rules for every workstream
@@ -16,7 +16,7 @@ fetched feed copy across users.
   (`tests/conftest.py` gives a `db` fixture; it skips when `TEST_DATABASE_URL` is unset).
 
 ## AI rules
-- One provider: `opencode-go`, one key (`OPENCODE_API_KEY`, or the user's own).
+- Default provider: `opencode-go`. Users can connect others (see `ai-service/providers.js`).
 - Jev (`jev-1.16`) decides; DeepSeek (`deepseek-v4.1-flash`) writes.
 - **Jev runs only for categories with `ai_enabled` and a prompt** (plus user-created
   `topic` filters, which are explicit AI opt-ins). Summaries run on click only.
@@ -28,7 +28,7 @@ fetched feed copy across users.
 Also owns: `Dockerfile.app`, `dockerfile`, `scripts/start_app_*.sh`, `docker-compose*.yml`,
 `requirements.txt`, `.env.example`, `backend/config.py`.
 Node >= 22.19 service on `127.0.0.1:3470` using `@earendil-works/pi-ai`, provider
-`opencode-go`. `GET /health`, `GET /models`, `POST /classify`, `POST /complete`, `POST /usage`.
+every provider in `providers.js`. `GET /health`, `POST /providers`, `/classify`, `/complete`, `/usage`, `/refresh`, `/login/start|poll|cancel`.
 Requires header `x-internal-api-key` when `INTERNAL_API_KEY` is set.
 
 Python contract (`backend/ai_client.py`), used by B and C:

@@ -1,10 +1,14 @@
 """
-Client for the local AI service (ai-service/). Resolves each user's key and
-models, and records token usage in `ai_usage`.
+Client for the local AI service (ai-service/). Resolves each user's provider,
+credential and models, and records token usage in `ai_usage`.
 """
 
 import asyncio
+import hashlib
+import json
 import logging
+import time
+import uuid
 import weakref
 from dataclasses import dataclass
 from typing import Optional
@@ -21,6 +25,11 @@ MAX_CONCURRENT_REQUESTS = 4
 # A little above the service's own timeouts, so its error reaches us first.
 CLASSIFY_TIMEOUT_SECONDS = 25
 COMPLETE_TIMEOUT_SECONDS = 100
+LOGIN_TIMEOUT_SECONDS = 30
+# Sign-ins are renewed when they have less than this left.
+REFRESH_MARGIN_MS = 5 * 60 * 1000
+# The provider behind OPENCODE_API_KEY, which users without their own key share.
+SERVER_PROVIDER = "opencode-go"
 
 
 class AIError(Exception):
@@ -88,54 +97,219 @@ async def _request(method: str, path: str, *, timeout: float, json: Optional[dic
 
 
 async def user_settings(user_id: int) -> dict:
-    """Effective AI settings. `api_key` is the user's own key, else the server's."""
+    """Effective AI settings. `*_ready` is whether the chosen provider has a usable credential."""
     conn = await database.get_db_connection()
     try:
-        row = await conn.fetchrow(
-            "SELECT api_key_encrypted, classifier_model, chat_model, daily_token_budget "
-            "FROM user_ai_settings WHERE user_id = $1",
-            user_id,
-        )
+        row = await conn.fetchrow("SELECT * FROM user_ai_settings WHERE user_id = $1", user_id)
+        connections = {
+            r["provider"]: r["needs_login"]
+            for r in await conn.fetch(
+                "SELECT provider, needs_login FROM ai_connections WHERE user_id = $1", user_id
+            )
+        }
     finally:
         await database.release_db_connection(conn)
 
     row = dict(row) if row else {}
-    encrypted = row.get("api_key_encrypted")
-    api_key = Config.OPENCODE_API_KEY
-    if encrypted:
-        try:
-            api_key = secret_box.decrypt(encrypted)
-        except secret_box.SecretDecryptError:
-            # Don't silently bill the server key for a user who chose their own.
-            logger.warning("Stored AI key for user %s cannot be decrypted", user_id)
-            api_key = None
+
+    def ready(provider: str) -> bool:
+        if provider in connections:
+            return not connections[provider]
+        return provider == SERVER_PROVIDER and bool(Config.OPENCODE_API_KEY)
+
+    settings = {}
+    for role, default_model in (("classifier", Config.AI_CLASSIFIER_MODEL), ("chat", Config.AI_CHAT_MODEL)):
+        provider = row.get(f"{role}_provider") or SERVER_PROVIDER
+        settings[f"{role}_provider"] = provider
+        settings[f"{role}_model"] = row.get(f"{role}_model") or default_model
+        settings[f"{role}_ready"] = ready(provider)
+        settings[f"{role}_needs_login"] = connections.get(provider, False)
     budget = row.get("daily_token_budget")
+    settings["daily_token_budget"] = Config.AI_DAILY_TOKEN_BUDGET if budget is None else budget
+    settings["second_opinion"] = row.get("second_opinion", True)
+    settings["topics_everywhere"] = row.get("topics_everywhere", False)
+    return settings
+
+
+def _load_credential(row) -> dict:
+    try:
+        value = secret_box.decrypt(row["credential_encrypted"])
+    except secret_box.SecretDecryptError as e:
+        # Don't silently bill the server key for a user who chose their own.
+        raise AIError("not_configured", "The saved AI credential cannot be read. Connect again.") from e
+    return json.loads(value) if row["auth_type"] == "oauth" else {"type": "api_key", "key": value}
+
+
+def _expires_soon(credential: dict) -> bool:
+    return (
+        credential["type"] == "oauth"
+        and credential.get("expires", 0) < time.time() * 1000 + REFRESH_MARGIN_MS
+    )
+
+
+async def _refresh(user_id: int, provider: str) -> dict:
+    """Renew a sign-in. The row lock spans the request: providers replace the refresh
+    token each time, so two renewals at once would invalidate the sign-in."""
+    conn = await database.get_db_connection()
+    try:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT auth_type, credential_encrypted, needs_login FROM ai_connections "
+                "WHERE user_id = $1 AND provider = $2 FOR UPDATE",
+                user_id, provider,
+            )
+            if row is None or row["needs_login"]:
+                raise AIError("auth", "Sign in again")
+            credential = _load_credential(row)
+            if not _expires_soon(credential):
+                return credential  # renewed while we waited
+            try:
+                data = await _request(
+                    "POST", "/refresh", json={"provider": provider, "credential": credential}, timeout=20
+                )
+                credential, rejected = data["credential"], None
+            except AIError as e:
+                if e.kind != "auth":
+                    raise
+                rejected = e
+            await conn.execute(
+                "UPDATE ai_connections SET credential_encrypted = $3, needs_login = $4, updated_at = NOW() "
+                "WHERE user_id = $1 AND provider = $2",
+                user_id, provider, secret_box.encrypt(json.dumps(credential)), rejected is not None,
+            )
+    finally:
+        await database.release_db_connection(conn)
+    if rejected:
+        raise rejected
+    return credential
+
+
+async def credential_for(user_id: int, provider: str) -> dict:
+    conn = await database.get_db_connection()
+    try:
+        row = await conn.fetchrow(
+            "SELECT auth_type, credential_encrypted, needs_login FROM ai_connections "
+            "WHERE user_id = $1 AND provider = $2",
+            user_id, provider,
+        )
+    finally:
+        await database.release_db_connection(conn)
+    if row is None:
+        if provider == SERVER_PROVIDER and Config.OPENCODE_API_KEY:
+            return {"type": "api_key", "key": Config.OPENCODE_API_KEY}
+        raise AIError("not_configured", "No AI provider is connected")
+    if row["needs_login"]:
+        raise AIError("auth", "Sign in again")
+    credential = _load_credential(row)
+    if _expires_soon(credential):
+        # Shielded: a cancelled request must not lose the new token halfway.
+        credential = await asyncio.shield(_refresh(user_id, provider))
+    return credential
+
+
+async def save_connection(user_id: int, provider: str, credential: dict) -> None:
+    oauth = credential["type"] == "oauth"
+    conn = await database.get_db_connection()
+    try:
+        await conn.execute(
+            "INSERT INTO ai_connections (user_id, provider, auth_type, credential_encrypted) "
+            "VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, provider) DO UPDATE SET "
+            "auth_type = EXCLUDED.auth_type, credential_encrypted = EXCLUDED.credential_encrypted, "
+            "needs_login = FALSE, updated_at = NOW()",
+            user_id, provider, credential["type"],
+            secret_box.encrypt(json.dumps(credential) if oauth else credential["key"]),
+        )
+    finally:
+        await database.release_db_connection(conn)
+
+
+async def connections(user_id: int) -> dict[str, dict]:
+    """provider -> {auth_type, needs_login, credential or None}"""
+    conn = await database.get_db_connection()
+    try:
+        rows = await conn.fetch(
+            "SELECT provider, auth_type, needs_login, credential_encrypted FROM ai_connections WHERE user_id = $1",
+            user_id,
+        )
+    finally:
+        await database.release_db_connection(conn)
+    found = {}
+    for row in rows:
+        try:
+            credential = _load_credential(row)
+        except AIError:
+            credential = None
+        found[row["provider"]] = {
+            "auth_type": row["auth_type"], "needs_login": row["needs_login"], "credential": credential,
+        }
+    return found
+
+
+async def list_providers(user_id: int) -> list[dict]:
+    """Every provider, with the user's connection and the models it gives them."""
+    connected = await connections(user_id)
+    credentials = {k: v["credential"] for k, v in connected.items() if v["credential"]}
+    data = await _request("POST", "/providers", json={"credentials": credentials}, timeout=10)
+    for provider in data["providers"]:
+        connection = connected.get(provider["id"])
+        shared = provider["id"] == SERVER_PROVIDER and bool(Config.OPENCODE_API_KEY)
+        provider["connected"] = connection["auth_type"] if connection else "server" if shared else None
+        provider["needs_login"] = bool(connection and (connection["needs_login"] or not connection["credential"]))
+    return data["providers"]
+
+
+def _device_id() -> str:
+    """A stable id for this installation, which ChatGPT sign-in requires."""
+    digest = hashlib.sha256(b"newsy-device:" + Config.AUTH_SECRET_KEY.encode()).digest()
+    return str(uuid.UUID(bytes=digest[:16], version=4))
+
+
+async def start_login(user_id: int, provider: str) -> dict:
+    return await _request(
+        "POST", "/login/start", timeout=LOGIN_TIMEOUT_SECONDS,
+        json={"provider": provider, "owner": str(user_id), "deviceId": _device_id()},
+    )
+
+
+async def poll_login(user_id: int, login_id: str, value: Optional[str] = None) -> dict:
+    """Login state without the credential, which is saved here once it arrives."""
+    view = await _request(
+        "POST", "/login/poll", timeout=LOGIN_TIMEOUT_SECONDS,
+        json={"id": login_id, "owner": str(user_id), "value": value},
+    )
+    credential = view.pop("credential", None)
+    if credential:
+        await save_connection(user_id, view["provider"], credential)
+    return view
+
+
+async def cancel_login(user_id: int, login_id: str) -> None:
+    await _request("POST", "/login/cancel", json={"id": login_id, "owner": str(user_id)}, timeout=10)
+
+
+async def _target(user_id: int, role: str) -> dict:
+    settings = await user_settings(user_id)
+    provider = settings[f"{role}_provider"]
     return {
-        "classifier_model": row.get("classifier_model") or Config.AI_CLASSIFIER_MODEL,
-        "chat_model": row.get("chat_model") or Config.AI_CHAT_MODEL,
-        "daily_token_budget": Config.AI_DAILY_TOKEN_BUDGET if budget is None else budget,
-        "api_key": api_key,
-        "has_own_key": bool(encrypted),
+        "provider": provider,
+        "model": settings[f"{role}_model"],
+        "credential": await credential_for(user_id, provider),
     }
 
 
-async def _key_and_model(user_id: int, model_setting: str) -> tuple[str, str]:
-    settings = await user_settings(user_id)
-    if not settings["api_key"]:
-        raise AIError("not_configured", "No OpenCode API key configured")
-    return settings["api_key"], settings[model_setting]
-
-
-async def _record_usage(user_id: int, kind: str, feature: str, model: str, usage: Usage) -> None:
+async def _record_usage(
+    user_id: int, kind: str, feature: str, provider: str, model: str, usage: Usage
+) -> None:
     try:
         conn = await database.get_db_connection()
         try:
             await conn.execute(
-                "INSERT INTO ai_usage (user_id, kind, feature, model, input_tokens, output_tokens, cost_usd) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                "INSERT INTO ai_usage (user_id, kind, feature, provider, model, input_tokens, output_tokens, cost_usd) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                 user_id,
                 kind,
                 feature,
+                provider,
                 model,
                 usage.input_tokens,
                 usage.output_tokens,
@@ -161,42 +335,38 @@ async def _call(path: str, payload: dict, result_field: str, timeout: float) -> 
 
 
 async def classify(state: dict, questions: dict, *, user_id: int, feature: str) -> ClassifyResult:
-    api_key, model = await _key_and_model(user_id, "classifier_model")
+    target = await _target(user_id, "classifier")
     answers, usage, model = await _call(
         "/classify",
-        {"model": model, "state": state, "questions": questions, "apiKey": api_key},
+        {**target, "state": state, "questions": questions},
         "answers",
         CLASSIFY_TIMEOUT_SECONDS,
     )
-    await _record_usage(user_id, "classify", feature, model, usage)
+    await _record_usage(user_id, "classify", feature, target["provider"], model, usage)
     return ClassifyResult(answers, usage, model)
 
 
 async def complete(
     system: str, prompt: str, *, user_id: int, feature: str, max_tokens: int = 600
 ) -> CompleteResult:
-    api_key, model = await _key_and_model(user_id, "chat_model")
+    target = await _target(user_id, "chat")
     text, usage, model = await _call(
         "/complete",
-        {"model": model, "system": system, "prompt": prompt, "maxTokens": max_tokens, "apiKey": api_key},
+        {**target, "system": system, "prompt": prompt, "maxTokens": max_tokens},
         "text",
         COMPLETE_TIMEOUT_SECONDS,
     )
-    await _record_usage(user_id, "complete", feature, model, usage)
+    await _record_usage(user_id, "complete", feature, target["provider"], model, usage)
     return CompleteResult(text, usage, model)
 
 
-async def list_models() -> dict:
-    return await _request("GET", "/models", timeout=10)
-
-
-async def quota(api_key: Optional[str] = None) -> Optional[dict]:
-    """Provider usage for `api_key` (default: the server key), or None if unavailable."""
-    api_key = api_key or Config.OPENCODE_API_KEY
-    if not api_key:
-        return None
+async def quota(user_id: int) -> Optional[dict]:
+    """OpenCode Go plan usage, or None if it isn't connected or doesn't answer."""
     try:
-        data = await _request("POST", "/usage", json={"apiKey": api_key}, timeout=CLASSIFY_TIMEOUT_SECONDS)
+        credential = await credential_for(user_id, SERVER_PROVIDER)
+        data = await _request(
+            "POST", "/usage", json={"apiKey": credential["key"]}, timeout=CLASSIFY_TIMEOUT_SECONDS
+        )
     except AIError:
         return None
     return data.get("usage")

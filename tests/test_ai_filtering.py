@@ -22,6 +22,7 @@ class Fake:
     def __init__(self):
         self.calls, self.completes = [], []
         self.first, self.second = 0.95, 0.95  # relevance at stage 1 / stage 2
+        self.model, self.options = "m1", {"second_opinion": True, "topics_everywhere": False}
         self.reply, self.fail, self.budget, self.used = "Yes.", None, 100000, 0
 
     async def classify(self, state, questions, *, user_id, feature):
@@ -43,8 +44,9 @@ class Fake:
         return ai_client.CompleteResult(self.reply, ai_client.Usage(5, 1, 0.0), "ds")
 
     async def user_settings(self, user_id):
-        return {"daily_token_budget": self.budget, "api_key": "k", "has_own_key": False,
-                "classifier_model": "jev", "chat_model": "ds"}
+        roles = {f"{role}_{key}": value for role in ("classifier", "chat")
+                 for key, value in (("provider", "p"), ("model", self.model), ("ready", True), ("needs_login", False))}
+        return {**roles, "daily_token_budget": self.budget, **self.options}
 
     async def tokens_used_today(self, user_id):
         return self.used
@@ -208,19 +210,18 @@ async def test_feedback_preview_and_isolation(db, env, fake, monkeypatch):
     # general answers were already cached; only the new prompt was asked
     assert fake.calls[-1][1] == ["relevant"]
     assert (await ai_api.get_status(Req()))["state"] == "ok"
-    await ai_api.put_ai_settings(Req({"api_key": "secret", "daily_token_budget": 5}))
-    stored = await db.fetchval("SELECT api_key_encrypted FROM user_ai_settings")
-    assert stored and "secret" not in stored
+    await ai_api.put_ai_settings(Req({"daily_token_budget": 5, "topics_everywhere": True}))
+    assert await db.fetchval("SELECT topics_everywhere FROM user_ai_settings")
     await db.execute(
         "INSERT INTO ai_usage (user_id, kind, feature, model, input_tokens) VALUES ($1, 'classify', 'filter', 'jev', 7)",
         env["user_id"])
 
-    async def quota(api_key=None):
-        return {"key": api_key}
+    async def quota(user_id):
+        return {"for": user_id}
 
     monkeypatch.setattr(ai_client, "quota", quota)
     usage = await ai_api.get_usage(Req())
-    assert usage["month"][0]["input_tokens"] == 7 and usage["quota"] == {"key": "k"}
+    assert usage["month"][0]["input_tokens"] == 7 and usage["quota"] == {"for": user["id"]}
 
     user["id"] = await db.fetchval(
         "INSERT INTO users (username, email, password_hash) VALUES ('bo', 'bo@e.com', 'x') RETURNING id")
@@ -275,3 +276,40 @@ async def test_worker_poll_filters_and_notifies_only_matches(db, env, fake, monk
     assert len(sent) == 1 and len(sent[0]) == 1
     rows = await db.fetch("SELECT status FROM article_ai_decisions ORDER BY status")
     assert [r["status"] for r in rows] == ["match", "reject"]
+
+
+async def test_new_model_does_not_reuse_old_answers(db, env, fake):
+    a = await article(db, env)
+    await run(db, env, a)
+    fake.model, fake.first = "m2", 0.05
+    assert await run(db, env, a) == "reject"
+    assert len(fake.calls) == 2
+
+
+async def test_second_opinion_can_be_turned_off(db, env, fake):
+    fake.first = fake.second = 0.52
+    fake.options["second_opinion"] = False
+    assert await run(db, env, await article(db, env)) == "match"
+    assert not fake.completes
+
+
+async def test_topic_filters_follow_the_category_switch(db, env, fake):
+    from backend import keyword_filter
+
+    await db.execute(
+        "INSERT INTO article_filters (user_id, name, filter_type, filter_value) VALUES ($1, 't', 'topic', 'rust')",
+        env["user_id"])
+    await db.execute("UPDATE categories SET ai_enabled = false")
+
+    async def check():
+        a = await article(db, env, title=f"T{next(_links)}")
+        await keyword_filter.process_article_filters(
+            a, env["user_id"], "T", "l", "d", "", "Tech", env["category_id"], "Src", db, feed_id=env["feed_id"])
+        return len(fake.calls)
+
+    assert await check() == 0
+    fake.options["topics_everywhere"] = True
+    assert await check() == 1
+    fake.options["topics_everywhere"] = False
+    await db.execute("UPDATE categories SET ai_enabled = true")
+    assert await check() == 1  # the same text was answered already

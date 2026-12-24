@@ -1,6 +1,6 @@
 """
 AI category filtering with Jev, cheapest step first: mute rules, story reuse,
-answer cache, age, daily budget, title only, title + excerpt, DeepSeek second look.
+answer cache, age, daily budget, title only, title + excerpt, a second look by the writing model.
 
 Categories without ai_enabled and a prompt never cause an AI call.
 """
@@ -66,6 +66,21 @@ def relevant_question(prompt: str) -> dict:
     }
 
 
+async def _model_key(user_id: int, role: str) -> str:
+    """Part of every cache key, so a new model doesn't inherit another one's answers."""
+    settings = await ai_client.user_settings(user_id)
+    return f"{settings[f'{role}_provider']}:{settings[f'{role}_model']}"
+
+
+async def topics_allowed(conn, user_id: int, category_id: int | None) -> bool:
+    """Topic filters use AI, so they follow the category's AI switch unless the user opts out."""
+    if (await ai_client.user_settings(user_id))["topics_everywhere"]:
+        return True
+    return bool(await conn.fetchval(
+        "SELECT ai_enabled FROM categories WHERE id = $1 AND user_id = $2", category_id, user_id
+    ))
+
+
 async def budget_spent(user_id: int) -> bool:
     budget = (await ai_client.user_settings(user_id)).get("daily_token_budget")
     return budget is not None and await ai_client.tokens_used_today(user_id) >= budget
@@ -93,7 +108,7 @@ async def _store(conn, content_hash: str, question_hash: str, answer: dict):
 async def ask(conn, state: dict, questions: dict, *, user_id: int, feature: str,
               allow_call: bool = True) -> tuple[dict, int]:
     """Answers from the cache, asking the model only for the rest. Returns (answers, input tokens)."""
-    content_hash = _hash(state)
+    content_hash = _hash([await _model_key(user_id, "classifier"), state])
     answers, missing = {}, {}
     for name, question in questions.items():
         answer = await _cached(conn, content_hash, _hash(question))
@@ -161,10 +176,10 @@ async def match_topic(conn, user_id: int, title: str, source: str, description: 
 
 
 async def second_look(conn, user_id: int, article, prompt: str) -> bool | None:
-    """DeepSeek yes/no for borderline articles; None when it can't say."""
+    """The writing model's yes/no for borderline articles; None when it can't say."""
     title = article["title"] or ""
     excerpt = plain_excerpt(article["description"], 1000)
-    content_hash = _hash({"title": title, "excerpt": excerpt})
+    content_hash = _hash([await _model_key(user_id, "chat"), title, excerpt])
     question_hash = _hash(["second_look", prompt])
     try:
         cached = await _cached(conn, content_hash, question_hash)
@@ -319,7 +334,8 @@ async def decide(conn, article_id: int, user_id: int, category_id: int,
     threshold = category["ai_threshold"]
     status = "match" if probability >= threshold - 1e-6 else "reject"
     decided_by = f"stage{stage}"
-    if stage == 2 and abs(probability - threshold) <= SECOND_LOOK_MARGIN + 1e-6:
+    close = stage == 2 and abs(probability - threshold) <= SECOND_LOOK_MARGIN + 1e-6
+    if close and (await ai_client.user_settings(user_id))["second_opinion"]:
         answer = await second_look(conn, user_id, article, prompt)
         status = "unsure" if answer is None else "match" if answer else "reject"
         decided_by = "second_look"

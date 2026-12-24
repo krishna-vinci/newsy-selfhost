@@ -4,7 +4,7 @@
 
 **Default Docker layout:** 3 containers — `newsy-app`, `go-scheduler`, and `newsy_db`
 
-**Core libraries:** pi-ai (OpenCode Go), RapidFuzz, feedparser, readability-lxml
+**Core libraries:** pi-ai, RapidFuzz, feedparser, readability-lxml
 
 Newsy is a self-hosted news app for people who follow many sources and want a clean, reliable way to stay updated. It brings feeds, categories, saved reading, reports, and notifications into one place, backed by a lightweight Go scheduler designed to handle large feed sets efficiently.
 
@@ -155,7 +155,7 @@ Notes:
 - `PUBLIC_URL` should match the URL users will actually open.
 - `FEED_DISCOVERY_API_BASE_URL` already points to the bundled feed discovery service running inside the main app container.
 - `FEED_DISCOVERY_HOST_PORT` controls the optional host port for opening the discovery service directly.
-- AI features are optional, but require an OpenCode Go API key (see [AI setup](#ai-setup)).
+- AI features are optional, but need an AI provider (see [AI setup](#ai-setup)).
 - Telegram notifications are optional, but require a bot token.
 - On first run, create the initial admin account through the bootstrap flow.
 
@@ -197,14 +197,25 @@ this is the case.
 
 ## AI setup
 
-AI runs through [OpenCode Go](https://opencode.ai). Set one key in `.env`, or let each user store their own in the app:
+Each user connects providers in **Settings → AI Filters → AI account**. To share one [OpenCode Go](https://opencode.ai) key with every user, set it in `.env`:
 
 ```env
 OPENCODE_API_KEY=...
 ```
 
-- `jev-1.16` filters articles and `deepseek-v4.1-flash` writes summaries and briefings.
-- Filtering runs only in categories where AI is enabled and a prompt is set, and for topic filters you create. Summaries run when you ask for them, briefings only for report schedules that enable them.
+| Provider | Sign in with a plan | API key | Can filter articles |
+| --- | --- | --- | --- |
+| OpenCode Go, OpenCode Zen, Typesafe, Vercel AI Gateway | | Yes | Yes |
+| OpenRouter | Yes | Yes | Yes |
+| GitHub Copilot | Yes | | If the plan includes a decision model |
+| OpenAI | ChatGPT | Yes | With an API key only |
+| xAI | Yes | Yes | |
+| Anthropic, Google, DeepSeek, Mistral, Groq | | Yes | |
+
+- Filtering and writing each have their own provider and model. By default `jev-1.16` filters and `deepseek-v4.1-flash` writes summaries and briefings, both through OpenCode Go.
+- OpenAI and OpenRouter sign-ins end on a `127.0.0.1` or `localhost` address that does not load. Copy that address into Newsy to finish.
+- Keys and sign-ins are encrypted with `AUTH_SECRET_KEY`. If you change it, connect the providers again.
+- Filtering and topic filters run only in categories where AI is enabled. Users can let topic filters run everywhere in **AI account**. Summaries run when you ask for them, briefings only for report schedules that enable them.
 - `AI_DAILY_TOKEN_BUDGET` caps each user's daily filtering tokens.
 - `OPENAI_*` variables are no longer used.
 
